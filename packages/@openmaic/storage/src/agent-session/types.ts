@@ -78,10 +78,16 @@ export interface AgentSessionMeta {
   id: string;
   ownerId: string;
   prompt: string;
+  title?: string;
   /** The immutable stage with which the conversation was created. */
   stageId: string;
   skillId?: string;
   origin?: string;
+  /**
+   * The interface language the session was created in, as the host recorded
+   * it. Opaque to the package: stored and read back, never interpreted.
+   */
+  locale?: string;
   existingCourse: boolean;
   status: AgentSessionStatus;
   /** The consecutive-failure generation, incremented by every successful claim. */
@@ -92,6 +98,13 @@ export interface AgentSessionMeta {
   updatedAt: number;
   lease?: AgentSessionLease;
   error?: string;
+  /**
+   * Present (and true) when the session is waiting for the user's answer: its
+   * newest `user_question` event has no later non-blank user message, and no
+   * run is queued or running. Derived by the store from the event log, never
+   * written by a caller; absent means "not waiting".
+   */
+  awaitingAnswer?: true;
 }
 
 export interface CreateAgentSessionInput {
@@ -103,7 +116,11 @@ export interface CreateAgentSessionInput {
   stageId?: string;
   skillId?: string;
   origin?: string;
+  /** The interface language of the creating request; opaque to the package. */
+  locale?: string;
   existingCourse?: boolean;
+  /** New callers opt into the one-shot automatic-title lifecycle explicitly. */
+  titleState?: 'pending';
   /** Existing-course sessions may begin terminal and requeue on the first message. */
   status?: 'queued' | 'succeeded';
 }
@@ -121,6 +138,8 @@ export interface ClaimAgentSessionOptions {
   maxAttempts: number;
   /** Restricts a claim to one session instead of scanning the oldest candidates. */
   sessionId?: string;
+  /** Sessions still executing in this worker process must not be re-leased after cancellation. */
+  excludeSessionIds?: readonly string[];
 }
 
 export interface FinishAgentSessionPatch {
@@ -147,11 +166,33 @@ export interface PostAgentUserMessageOptions {
   expectedOwnerId?: string;
 }
 
+/** How a user message answering an `ask_user` question was produced. */
+export type AgentSessionQuestionAnswerSource = 'option' | 'free_text' | 'auto_confirm';
+
+/**
+ * Provenance of a user message that answers an `ask_user` question, as the
+ * client reported it. The message text stays the answer itself; this records
+ * only how it was given: `option` (the user picked canned options),
+ * `free_text` (the user wrote some or all of it), or `auto_confirm` (the
+ * interface sent the recommended option for a user who did not respond).
+ */
+export interface AgentSessionQuestionAnswer {
+  /** The event seq of the `user_question` event being answered. */
+  questionSeq: number;
+  source: AgentSessionQuestionAnswerSource;
+  /** The `ask_user` option ids the answer contains, in the question's order. */
+  optionIds?: string[];
+}
+
 export interface PostAgentUserMessageInput {
   text: string;
   materials?: unknown[];
   elementRefs?: unknown[];
   courseRefs?: unknown[];
+  /** The interface language the message was sent from; opaque to the package. */
+  locale?: string;
+  /** Set when the message answers an `ask_user` question; validated by the host. */
+  questionAnswer?: AgentSessionQuestionAnswer;
 }
 
 /** A control-plane write was attempted through a retired or different owner. */
@@ -311,7 +352,8 @@ export interface AgentSessionStore {
     patch: FinishAgentSessionPatch,
   ): Promise<boolean>;
   releaseLease(sessionId: string, workerId: string): Promise<void>;
-  requestCancel(sessionId: string): Promise<void>;
+  /** settle also revokes the worker lease and records cancellation without waiting for acknowledgement. */
+  requestCancel(sessionId: string, options?: { settle?: boolean }): Promise<void>;
   getCancelRequestedAt(sessionId: string): Promise<number | null>;
   isCancelRequested(sessionId: string): Promise<boolean>;
   clearCancel(
@@ -341,6 +383,38 @@ export interface AgentSessionStore {
   mergeOwner(fromOwnerId: string, toOwnerId: string): Promise<number>;
 }
 
+export interface AgentSessionTitleStore {
+  setManualSessionTitle(
+    sessionId: string,
+    ownerId: string,
+    title: string | null,
+  ): Promise<AgentSessionMeta | null>;
+}
+
+/** Optional recovery capability; detachment and its recovery event commit together. */
+export interface AgentSessionSkillStore {
+  detachSessionSkill(
+    sessionId: string,
+    input: {
+      ownerId: string;
+      workerId: string;
+      attempt: number;
+      skillId: string;
+      notice: Omit<NewAgentSessionEvent, 'attempt'>;
+    },
+  ): Promise<boolean>;
+}
+
+/** One-shot automatic-title state transitions, separate from lifecycle authority. */
+export interface AgentSessionAutomaticTitleStore {
+  claimAutomaticSessionTitle(sessionId: string, ownerId: string): Promise<string | null>;
+  setAutomaticSessionTitle(
+    sessionId: string,
+    ownerId: string,
+    title: string,
+  ): Promise<AgentSessionMeta | null>;
+}
+
 export interface NewAgentSessionEvent {
   ts: number;
   attempt: number;
@@ -361,6 +435,10 @@ export interface AgentSessionUserMessage {
   materials: unknown[];
   /** Classrooms the message named with `@`; the runner composes them into the run. */
   courseRefs?: unknown[];
+  /** The interface language the message was sent from, as posted. */
+  locale?: string;
+  /** How the message answered an `ask_user` question, when it was posted as one. */
+  questionAnswer?: AgentSessionQuestionAnswer;
 }
 
 /** The durable stream has separate lease-bound and control-plane writers. */
@@ -385,7 +463,12 @@ export interface AgentSessionEventLog {
   ): Promise<number | null>;
   appendUserMessage(
     sessionId: string,
-    input: { text: string; delivery: 'steer' | 'queued'; clientRequestId?: string },
+    input: {
+      text: string;
+      delivery: 'steer' | 'queued';
+      clientRequestId?: string;
+      questionAnswer?: AgentSessionQuestionAnswer;
+    },
   ): Promise<number>;
   listUserMessages(sessionId: string): Promise<AgentSessionUserMessage[]>;
   readEventsAfter(
@@ -417,6 +500,7 @@ export const OWNER_SESSION_EVENT_TYPES = [
   'session_status',
   'session_deleted',
   'session_cancel_requested',
+  'session_title',
 ] as const;
 
 export type OwnerSessionEventType = (typeof OWNER_SESSION_EVENT_TYPES)[number];
@@ -431,8 +515,15 @@ export type NewOwnerSessionEvent =
       type: 'session_created' | 'session_status';
       status: AgentSessionStatus;
       attempt: number;
+      /**
+       * Whether the session awaits an answer in the recorded status (see
+       * {@link AgentSessionMeta.awaitingAnswer}). The projection derives it
+       * itself when the event is appended; a caller-supplied value is ignored.
+       */
+      awaitingAnswer?: true;
     })
-  | (OwnerSessionEventBase & { type: 'session_deleted' | 'session_cancel_requested' });
+  | (OwnerSessionEventBase & { type: 'session_deleted' | 'session_cancel_requested' })
+  | (OwnerSessionEventBase & { type: 'session_title'; title: string | null });
 
 export type PersistedOwnerSessionEvent = NewOwnerSessionEvent & {
   /** Decimal bigint text avoids rounding a replay cursor in JavaScript. */

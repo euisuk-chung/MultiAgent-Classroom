@@ -13,7 +13,22 @@
  *
  * POST /api/generate/voice
  */
+import { authorizeMediaModel } from '@/lib/server/model-config/media';
+import { modelAuthorizationResponse } from '@/lib/server/api-response';
 
+import { TTS_PROVIDERS } from '@/lib/audio/constants';
+import {
+  adapterOptions,
+  mediaResolutionResponse,
+  RequestedProviderRefusedError,
+  resolveMediaSlot,
+  type MediaConnection,
+} from '@/lib/server/model-config/media';
+import { requestWorkspaceId } from '@/lib/server/model-config/runtime';
+import {
+  listAccountVoicesForConnection,
+  personalVoiceAccount,
+} from '@/lib/server/audio/account-voices';
 import { NextRequest } from 'next/server';
 import {
   isServerConfiguredProvider,
@@ -25,7 +40,7 @@ import {
 } from '@/lib/server/provider-config';
 import { createLogger } from '@/lib/logger';
 import { apiError, apiSuccess } from '@/lib/server/api-response';
-import { validateUrlForSSRF } from '@/lib/server/ssrf-guard';
+import { findUnsafeNetworkTargetError, validatePublicUrlForSSRF } from '@/lib/server/ssrf-guard';
 import { normalizeVoiceDesign } from '@/lib/audio/voice-design';
 import {
   getVoiceRegistrationAdapter,
@@ -36,9 +51,92 @@ import { InvalidReferenceAudioError } from '@/lib/audio/wav-validate';
 
 const log = createLogger('Voice Registration API');
 
-export const maxDuration = 30;
 const ROUTE_DEADLINE_MS = 29_000;
 const EXISTS_LOOKUP_SLICE_MS = 5_000;
+
+/** Account management uses the resolved workspace service; no credential is sent by the browser. */
+async function withVoiceService(
+  req: NextRequest,
+  expectedProviderId: unknown,
+  expectedServiceId: unknown,
+  expectedRevision: number | undefined,
+  action: (connection: MediaConnection, signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  if (typeof expectedProviderId !== 'string' || !expectedProviderId) {
+    return apiError('MISSING_REQUIRED_FIELD', 400, 'providerId is required');
+  }
+  try {
+    const connection = await resolveMediaSlot('tts', {
+      workspaceId: await requestWorkspaceId(req),
+      expectedRevision,
+    });
+    if (
+      connection.providerId !== expectedProviderId ||
+      (expectedServiceId != null && expectedServiceId !== connection.serviceId)
+    ) {
+      return apiError('INVALID_REQUEST', 409, 'The active speech service has changed.');
+    }
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(ROUTE_DEADLINE_MS)]);
+    return await action(connection, signal);
+  } catch (error) {
+    const refused = mediaResolutionResponse(error, 'Text to speech');
+    if (refused) return refused;
+    const blocked = findUnsafeNetworkTargetError(error);
+    if (blocked) return apiError('INVALID_URL', 403, blocked.message);
+    return apiError(
+      'UPSTREAM_ERROR',
+      502,
+      'The speech provider could not complete the voice request.',
+    );
+  }
+}
+
+export async function GET(req: NextRequest) {
+  const revision = req.nextUrl.searchParams.get('expectedRevision');
+  const response = await withVoiceService(
+    req,
+    req.nextUrl.searchParams.get('providerId'),
+    req.nextUrl.searchParams.get('expectedServiceId'),
+    revision === null ? undefined : Number(revision),
+    async (connection, signal) => {
+      const voices = await listAccountVoicesForConnection(connection, signal);
+      return apiSuccess({
+        voices,
+        canDeleteRemote: Boolean(personalVoiceAccount(connection)?.remove),
+      });
+    },
+  );
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
+}
+
+/** Explicit remote deletion. Removing a saved profile is a separate, local operation. */
+export async function DELETE(req: NextRequest) {
+  const body = await req.json().catch(() => null);
+  const voiceId = typeof body?.voiceId === 'string' ? body.voiceId.trim() : '';
+  const kind = body?.kind;
+  if (!voiceId || (kind !== 'clone' && kind !== 'designed')) {
+    return apiError('INVALID_REQUEST', 400, 'A custom voice ID and kind are required.');
+  }
+  return withVoiceService(
+    req,
+    body?.providerId,
+    body?.expectedServiceId,
+    body?.expectedRevision,
+    async (connection, signal) => {
+      const account = personalVoiceAccount(connection);
+      if (!account?.remove) {
+        return apiError(
+          'INVALID_REQUEST',
+          403,
+          'Deleting a provider voice requires your own speech service account.',
+        );
+      }
+      await account.remove(account.config, voiceId, signal, kind);
+      return apiSuccess({ voiceId, vendorDeleted: true });
+    },
+  );
+}
 
 function childSignal(
   parent: AbortSignal,
@@ -75,6 +173,9 @@ export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
       providerId?: string;
+      expectedProviderId?: string;
+      expectedServiceId?: string;
+      expectedRevision?: number;
       voiceId?: string;
       descriptor?: unknown;
       language?: string;
@@ -85,18 +186,23 @@ export async function POST(req: NextRequest) {
       ttsBaseUrl?: string;
       ttsModelId?: string;
       action?: 'register' | 'delete';
+      kind?: 'clone' | 'designed';
     };
     providerId = typeof body.providerId === 'string' ? body.providerId : undefined;
     voiceId = typeof body.voiceId === 'string' ? body.voiceId.trim() : undefined;
     const design = normalizeVoiceDesign(body.descriptor);
 
-    if (!providerId) {
-      return apiError('MISSING_REQUIRED_FIELD', 400, 'providerId is required');
-    }
     if (!voiceId) {
       return apiError('MISSING_REQUIRED_FIELD', 400, 'voiceId is required');
     }
     const deleting = body.action === 'delete';
+    if (
+      !deleting &&
+      body.referenceAudioBase64 !== undefined &&
+      typeof body.referenceAudioBase64 !== 'string'
+    ) {
+      return apiError('INVALID_REQUEST', 400, 'referenceAudioBase64 must be a string');
+    }
     if (!deleting && !design && !body.referenceAudioBase64) {
       return apiError(
         'MISSING_REQUIRED_FIELD',
@@ -105,10 +211,38 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // A server-force-disabled provider is off for everyone (#665), same as the TTS route.
-    if (isServerTTSProviderDisabled(providerId)) {
-      return apiError('PROVIDER_DISABLED', 403, 'This TTS provider is disabled by the server');
+    // Voices register on the tts slot's provider; the provider, key and base
+    // URL a request names (deprecated) count only when it is unassigned.
+    const requestedProviderId = providerId;
+    let connection: MediaConnection;
+    try {
+      connection = await resolveMediaSlot('tts', {
+        workspaceId: await requestWorkspaceId(req),
+        expectedRevision: body.expectedRevision,
+        legacyRequest: async () =>
+          requestedProviderId
+            ? requestedTTSProvider(requestedProviderId, body.ttsApiKey, body.ttsBaseUrl)
+            : undefined,
+      });
+    } catch (error) {
+      const refused = mediaResolutionResponse(error, 'Text to speech');
+      if (refused) return refused;
+      throw error;
     }
+    if (
+      (body.expectedProviderId && body.expectedProviderId !== connection.providerId) ||
+      (body.expectedServiceId !== undefined && body.expectedServiceId !== connection.serviceId)
+    ) {
+      return apiError('INVALID_REQUEST', 409, 'The active speech service has changed.');
+    }
+    if (requestedProviderId && requestedProviderId !== connection.providerId) {
+      return apiError(
+        'INVALID_REQUEST',
+        400,
+        'Voices register on the configured text-to-speech provider, not the one requested',
+      );
+    }
+    providerId = connection.providerId;
 
     const adapter = getVoiceRegistrationAdapter(providerId);
     if (!adapter) {
@@ -119,18 +253,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Managed providers are admin-owned: ignore any client-sent key/baseUrl.
-    const managed = isServerConfiguredProvider('tts', providerId);
-    const clientBaseUrl = managed ? undefined : body.ttsBaseUrl || undefined;
-    if (clientBaseUrl) {
-      const ssrfError = await validateUrlForSSRF(clientBaseUrl);
-      if (ssrfError) {
-        return apiError('INVALID_URL', 403, ssrfError);
-      }
+    // Whether a configured provider registers voices depends on its options (a
+    // VoxCPM backend without runtime registration does not). The deprecated
+    // request path keeps its behaviour.
+    if (
+      !deleting &&
+      connection.origin === 'configuration' &&
+      !adapter.supportsRegistration(adapterOptions(connection))
+    ) {
+      return apiError(
+        'INVALID_REQUEST',
+        400,
+        `Provider "${providerId}" does not support voice registration with its configured options`,
+      );
     }
 
-    const apiKey = resolveTTSApiKey(providerId, managed ? undefined : body.ttsApiKey || undefined);
-    const baseUrl = resolveTTSBaseUrl(providerId, clientBaseUrl);
+    const { managed } = connection;
+    const publicOnly = connection.userEndpoint;
+    const apiKey = connection.apiKey ?? '';
+    const baseUrl =
+      connection.baseUrl ?? TTS_PROVIDERS[providerId as keyof typeof TTS_PROVIDERS]?.defaultBaseUrl;
     if (!baseUrl) {
       return apiError('MISSING_REQUIRED_FIELD', 400, 'TTS base URL is required');
     }
@@ -138,10 +280,18 @@ export async function POST(req: NextRequest) {
     const cfg: VoiceRegistrationConfig = {
       baseUrl,
       apiKey,
+      publicOnly,
+      // A server-configured provider's endpoint may be on a local network.
+      managed,
       model:
         providerId === 'qwen-tts'
           ? resolveQwenVoiceCloneModel()
-          : resolveTTSModel(providerId, body.ttsModelId),
+          : connection.origin === 'configuration'
+            ? connection.modelId
+            : resolveTTSModel(
+                providerId,
+                connection.origin === 'request' ? body.ttsModelId : connection.modelId,
+              ),
     };
 
     if (deleting) {
@@ -151,7 +301,7 @@ export async function POST(req: NextRequest) {
       // Vendor IDs may be present in exported classroom data, so possession of
       // an ID is not ownership. Only a caller-supplied account key authorizes
       // provider-side deletion; a managed server key must never be used here.
-      if (managed || !body.ttsApiKey?.trim()) {
+      if (connection.origin !== 'request' || managed || !body.ttsApiKey?.trim()) {
         return apiSuccess({
           voiceId,
           deleted: false,
@@ -161,9 +311,14 @@ export async function POST(req: NextRequest) {
             'The local voice profile can be removed, but the provider voice was not deleted.',
         });
       }
-      await adapter.deleteVoice(cfg, voiceId, deadline.signal);
+      if (adapter.listVoices && body.kind !== 'clone' && body.kind !== 'designed') {
+        return apiError('INVALID_REQUEST', 400, 'A custom voice kind is required.');
+      }
+      await adapter.deleteVoice(cfg, voiceId, deadline.signal, body.kind);
       return apiSuccess({ voiceId, deleted: true, vendorDeleted: true, localOnly: false });
     }
+
+    authorizeMediaModel(connection, 'tts', cfg.model);
 
     // Already registered → no-op (also avoids a redundant re-register when the
     // client offered a cached clip but the voice is still live on the backend).
@@ -201,11 +356,7 @@ export async function POST(req: NextRequest) {
 
     // First use → bootstrap-synthesize the descriptor, register, return the clip.
     if (adapter.supportsBootstrapReferenceClip === false) {
-      return apiError(
-        'INVALID_REQUEST',
-        400,
-        'This provider requires reference audio and a verbatim transcript',
-      );
+      return apiError('INVALID_REQUEST', 400, 'This provider requires reference audio');
     }
     const clip = await adapter.bootstrapReferenceClip(
       cfg,
@@ -230,10 +381,16 @@ export async function POST(req: NextRequest) {
       mimeType: clip.mimeType,
     });
   } catch (error) {
+    const authorization = modelAuthorizationResponse(error);
+    if (authorization) return authorization;
     log.error(
       `Voice registration failed [provider=${providerId ?? 'unknown'}, voiceId=${voiceId ?? 'unknown'}]:`,
       error,
     );
+    const blocked = findUnsafeNetworkTargetError(error);
+    if (blocked) {
+      return apiError('INVALID_URL', 403, blocked.message);
+    }
     if (error instanceof QwenVoiceCloneError) {
       return apiError(error.code, error.httpStatus || 502, qwenVoiceCloneErrorMessage(error));
     }
@@ -252,4 +409,36 @@ export async function POST(req: NextRequest) {
     clearTimeout(deadlineTimer);
     req.signal.removeEventListener('abort', abortFromRequest);
   }
+}
+
+/** The TTS provider a request names in its body (deprecated). */
+async function requestedTTSProvider(
+  providerId: string,
+  clientApiKey: string | undefined,
+  clientBaseUrl: string | undefined,
+): Promise<MediaConnection> {
+  // A server-force-disabled provider is off for everyone (#665), as in the TTS route.
+  if (isServerTTSProviderDisabled(providerId)) {
+    throw new RequestedProviderRefusedError(
+      apiError('PROVIDER_DISABLED', 403, 'This TTS provider is disabled by the server'),
+    );
+  }
+  // Managed providers are admin-owned: ignore any client-sent key/baseUrl.
+  const managed = isServerConfiguredProvider('tts', providerId);
+  const baseUrlFromClient = managed ? undefined : clientBaseUrl || undefined;
+  // A client BYOK base URL is always validated under the strict public policy;
+  // only a server-managed backend may inherit ALLOW_LOCAL_NETWORKS.
+  if (baseUrlFromClient) {
+    const ssrfError = await validatePublicUrlForSSRF(baseUrlFromClient);
+    if (ssrfError) throw new RequestedProviderRefusedError(apiError('INVALID_URL', 403, ssrfError));
+  }
+  const baseUrl = resolveTTSBaseUrl(providerId, baseUrlFromClient);
+  return {
+    providerId,
+    apiKey: resolveTTSApiKey(providerId, managed ? undefined : clientApiKey || undefined),
+    ...(baseUrl ? { baseUrl } : {}),
+    managed,
+    userEndpoint: Boolean(baseUrlFromClient),
+    origin: 'request',
+  };
 }

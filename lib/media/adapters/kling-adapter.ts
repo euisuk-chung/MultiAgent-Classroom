@@ -14,17 +14,25 @@
  * - kling-v2-6     (latest)
  * - kling-v1-6     (v1)
  *
- * API docs: https://docs.klingai.com/api
+ * The resolution is sent as `mode`: std renders 720p, pro renders 1080p.
+ *
+ * API docs:
+ * https://klingai.com/document-api/api/video/2-6/text-to-video/legacy
+ * https://klingai.com/document-api/guides/capability-map/video
  */
 
 import crypto from 'crypto';
 import type {
+  MediaProviderFetch,
   VideoGenerationConfig,
   VideoGenerationOptions,
   VideoGenerationResult,
+  VideoResolution,
 } from '../types';
+import { mediaFetchFor } from '../media-fetch';
 import { probeAuth } from '../probe-auth';
-import { runPolledTask } from '../polled-task';
+import { runPolledTask, type PolledTaskControl } from '../polled-task';
+import { assertNotRedirected } from '../redirect-guard';
 import { requireModel } from '../require-model';
 
 const DEFAULT_BASE_URL = 'https://api-beijing.klingai.com';
@@ -106,19 +114,33 @@ interface KlingPollResponse {
 // Dimension helpers
 // ---------------------------------------------------------------------------
 
-function getDimensions(aspectRatio?: string): {
+/** The `mode` that renders each resolution Kling accepts. */
+const KLING_MODES: Partial<Record<VideoResolution, 'std' | 'pro'>> = {
+  '720p': 'std',
+  '1080p': 'pro',
+};
+
+/**
+ * Estimated size of the delivered clip; Kling's task result reports none.
+ * Tolerant of any value: a task submitted before the current options were
+ * checked may carry one, and polling it must not fail on that.
+ */
+function getDimensions(
+  resolution?: string,
+  aspectRatio?: string,
+): {
   width: number;
   height: number;
 } {
+  const short = resolution === '1080p' ? 1080 : 720;
+  const long = Math.round((short * 16) / 9);
   switch (aspectRatio) {
     case '9:16':
-      return { width: 720, height: 1280 };
+      return { width: short, height: long };
     case '1:1':
-      return { width: 1080, height: 1080 };
-    case '4:3':
-      return { width: 1024, height: 768 };
+      return { width: short, height: short };
     default:
-      return { width: 1280, height: 720 }; // 16:9
+      return { width: long, height: short }; // 16:9
   }
 }
 
@@ -130,17 +152,26 @@ export async function testKlingConnectivity(
   config: VideoGenerationConfig,
 ): Promise<{ success: boolean; message: string }> {
   const baseUrl = config.baseUrl || DEFAULT_BASE_URL;
+  // A malformed key is a local configuration error, reported as such before
+  // any request (the probe's transport failures are reported generically).
+  let token: string;
+  try {
+    const { accessKey, secretKey } = parseApiKey(config.apiKey);
+    token = generateJWT(accessKey, secretKey);
+  } catch (err) {
+    return {
+      success: false,
+      message: `Kling connectivity error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   return probeAuth({
     providerName: 'Kling',
-    request: () => {
-      const { accessKey, secretKey } = parseApiKey(config.apiKey);
-      const token = generateJWT(accessKey, secretKey);
-      return fetch(`${baseUrl}/v1/videos/text2video/connectivity-test`, {
+    request: () =>
+      mediaFetchFor(config)(`${baseUrl}/v1/videos/text2video/connectivity-test`, {
         method: 'GET',
         redirect: 'manual',
         headers: { Authorization: `Bearer ${token}` },
-      });
-    },
+      }),
   });
 }
 
@@ -149,29 +180,39 @@ export async function testKlingConnectivity(
 // ---------------------------------------------------------------------------
 
 async function submitTask(
+  fetchImpl: MediaProviderFetch,
   baseUrl: string,
   token: string,
   model: string,
   options: VideoGenerationOptions,
 ): Promise<string> {
+  // Options are checked against the model before any call; this only guards
+  // a direct caller, so nothing is submitted in a mode the request did not ask for.
+  const resolution = options.resolution ?? '720p';
+  const mode = KLING_MODES[resolution];
+  if (!mode) throw new Error(`Kling does not support resolution ${resolution}`);
+
   const body: Record<string, unknown> = {
     model_name: model,
     prompt: options.prompt,
     negative_prompt: '',
-    mode: 'pro',
+    mode,
   };
 
   if (options.duration) body.duration = String(options.duration);
   if (options.aspectRatio) body.aspect_ratio = options.aspectRatio;
 
-  const response = await fetch(`${baseUrl}/v1/videos/text2video`, {
+  const response = await fetchImpl(`${baseUrl}/v1/videos/text2video`, {
     method: 'POST',
+    redirect: 'manual',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(body),
   });
+
+  assertNotRedirected(response, 'Kling');
 
   if (!response.ok) {
     const text = await response.text();
@@ -194,14 +235,18 @@ async function submitTask(
 // ---------------------------------------------------------------------------
 
 async function pollTask(
+  fetchImpl: MediaProviderFetch,
   baseUrl: string,
   token: string,
   taskId: string,
 ): Promise<KlingPollResponse['data']> {
-  const response = await fetch(`${baseUrl}/v1/videos/text2video/${taskId}`, {
+  const response = await fetchImpl(`${baseUrl}/v1/videos/text2video/${taskId}`, {
     method: 'GET',
+    redirect: 'manual',
     headers: { Authorization: `Bearer ${token}` },
   });
+
+  assertNotRedirected(response, 'Kling');
 
   if (!response.ok) {
     const text = await response.text();
@@ -223,6 +268,7 @@ async function pollTask(
 export async function generateWithKling(
   config: VideoGenerationConfig,
   options: VideoGenerationOptions,
+  control?: PolledTaskControl,
 ): Promise<VideoGenerationResult> {
   const model = requireModel(config.model, 'Kling');
   const baseUrl = config.baseUrl || DEFAULT_BASE_URL;
@@ -232,17 +278,17 @@ export async function generateWithKling(
   return runPolledTask<VideoGenerationResult>({
     submit: async () => ({
       status: 'submitted',
-      taskId: await submitTask(baseUrl, token, model, options),
+      taskId: await submitTask(mediaFetchFor(config), baseUrl, token, model, options),
     }),
     poll: async (taskId) => {
-      const result = await pollTask(baseUrl, token, taskId);
+      const result = await pollTask(mediaFetchFor(config), baseUrl, token, taskId);
 
       if (result.task_status === 'succeed') {
         const video = result.task_result?.videos?.[0];
         if (!video?.url) {
           throw new Error('Kling task succeeded but no video URL returned');
         }
-        const { width, height } = getDimensions(options.aspectRatio);
+        const { width, height } = getDimensions(options.resolution, options.aspectRatio);
         return {
           status: 'done',
           result: {
@@ -266,6 +312,7 @@ export async function generateWithKling(
     intervalMs: POLL_INTERVAL_MS,
     maxAttempts: MAX_POLL_ATTEMPTS,
     label: 'Kling video generation',
+    control,
     formatTimeout: ({ taskId, elapsedMs }) =>
       `Kling video generation timed out after ${elapsedMs / 1000}s (task: ${taskId})`,
   });

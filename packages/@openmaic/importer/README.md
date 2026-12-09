@@ -189,10 +189,13 @@ const slides = await parsedToSlides(json, { upload });
 
 ## 📞 `upload` 回调被调用的时机
 
+视频 `poster` 与图片使用同一上传配置：未提供 `upload` 时保留 base64；提供后等待上传完成，将回调返回的 URL 写入 `poster`。上传失败时保留原始封面，已有远程 URL 不重复上传。回调可对接 OSS 或其他存储服务。
+
 | 元素类型 | 源数据 | filename 示例 | dir |
 |---------|--------|---------------|-----|
 | 背景图片 | base64 → Blob | `background_<timestamp>.png` | `a2m` |
 | 图片元素 | base64 → Blob | `image_<timestamp>.png` | `a2m` |
+| 视频封面 | base64 → Blob | `poster_<element-id>.<图片扩展名>` | `a2m` |
 | 数学公式渲染图 | base64 → Blob | `math_<timestamp>.png` | `a2m` |
 | 形状的图案填充 | base64 → Blob | `pattern_<timestamp>.png` | `a2m` |
 | 音频 | 直接是 Blob | `audio_<timestamp>.mp3` | `a2m/audio` |
@@ -216,46 +219,16 @@ const slides = await parsedToSlides(json, { upload });
 
 ## 🧪 在 Next.js (Turbopack) 里用
 
-`maic-importer` 源码依赖 `pdfjs-dist`，其动态 `require()` 模式会被 Turbopack 拒绝。OpenMAIC 的做法：
-
-1. `pnpm run build` 把整个包（含 importPptx）打成 `dist/`。
-2. `scripts/sync-maic-importer.mjs` 把 `dist/` 复制到 `public/vendor/maic-importer/`。
-3. 在客户端组件里用**静态 URL 动态 import**，bundler 完全看不到：
+Load the package's compiled entry point on demand in a client component.
 
 ```ts
-import type * as PptxtojsonPro from '@openmaic/importer';
-
-const mod = (await import(
-  /* webpackIgnore: true */
-  /* turbopackIgnore: true */
-  /* @vite-ignore */
-  '/vendor/maic-importer/index.js'
-)) as typeof PptxtojsonPro;
-
-const slides = await mod.importPptx(file, { upload });
+const { importPptx } = await import('@openmaic/importer');
+const slides = await importPptx(file, { upload });
 ```
 
-类型仍走 workspace 包，IntelliSense 不丢。
-
-参考：`lib/import/use-import-pptx.ts`。
-
-### ⚠️ 部署依赖（必读）
-
-`public/vendor/maic-importer/` 是 **gitignored 的构建产物**，不进仓库，由 `postinstall`
-现生成（`pnpm --filter @openmaic/importer build` + `node scripts/sync-maic-importer.mjs`）。
-因此部署流水线**必须执行 `postinstall`**（或显式跑这两步），否则运行时
-`/vendor/maic-importer/index.js` 会 404，PPTX 导入功能失效。
-
-两道防护已就位：
-
-- **构建期断言**：根 `build` 脚本前置 `node scripts/assert-vendor-maic-importer.mjs`，
-  若 vendor 产物缺失则**构建直接失败**并给出修复提示，避免把必崩版本部署上线。
-- **运行期守卫**：`use-import-pptx.ts` 在动态 import 前先 `HEAD` 预检该 URL，
-  404 时抛出明确错误并提示 `import.error.parserUnavailable`，而不是把 404 HTML
-  当 JS 解析出诡异的 `SyntaxError`。
-
-> 另注：`git pull` 后若未重新 `pnpm install`，workspace 类型会更新但 URL 加载的
-> 仍是旧 `dist`，二者可能静默漂移——拉取后请重新安装。
+In a source checkout, `pnpm install` builds `dist/` for `@openmaic/importer`.
+The npm package ships that entry. The bundle preserves the PDF.js worker import
+so Next.js can bundle the parser and the browser can load the worker on demand.
 
 ---
 
@@ -478,3 +451,17 @@ const slides = await mod.importPptx(file, { upload });
 
 # 📄 开源协议
 MIT License | Copyright © 2020-PRESENT [pipipi-pikachu](https://github.com/pipipi-pikachu)
+
+## Tab 布局的环境差异
+
+PPTX 文本的 Tab 列会转换为固定宽度的可编辑行内容器。浏览器导入时使用
+Canvas 字体测量（依赖当时可用的字体）；服务端缺少浏览器字体测量能力时使用
+估算宽度，因此两种环境的列位置不保证完全一致。
+
+服务端输出的列带有 `min-width:max-content`，文字比估算值宽时允许列扩展，
+以减少相邻内容重叠。但后续 Tab 停靠点仍根据估算宽度选择，实际字体导致的
+列扩展可能使后续列累计偏移。该规则不保证所有选项都位于原始停靠点或画布内。
+
+已导入内容在浏览器打开后，目前不会自动重新测量 Tab 停靠点。需要更准确的
+字体布局时，可在目标字体加载完成后在浏览器重新导入原始 PPTX。对服务端导入
+结果增加浏览器重新测量属于后续工作，本次不改变现有布局算法。

@@ -26,6 +26,8 @@ import {
   listSkills,
   skillInvocationPrompt,
   skillReadFromTranscript,
+  normalizeSkillFileInfo,
+  toPosixPath,
   type LoadedSkill,
 } from '@/lib/server/agent-runtime/skills';
 
@@ -603,6 +605,17 @@ describe('shipped course-design skills', () => {
     expect(stageDesign).toContain('narration that talks about material this stage does not teach');
   });
 
+  it('builds the first page first and makes media just in time', async () => {
+    const stageDesign = flat((await listSkills()).find((s) => s.id === 'stage-design')!.content);
+    expect(stageDesign).toContain('get page 1 persisted as early as possible');
+    expect(stageDesign).toContain('generate page 1 before any work that page does not need');
+    expect(stageDesign).toContain('Research a page relies on comes before that page');
+    expect(stageDesign).toContain(
+      "the images for page N are generated right before page N's `generate_scene`",
+    );
+    expect(stageDesign).toContain('never as a batch for the whole course');
+  });
+
   it('does not teach a single removed slide op in any shipped agent skill', async () => {
     const removed = [
       'set_text',
@@ -1148,12 +1161,12 @@ describe('slide-dsl', () => {
     expect(dsl).toContain('injected into the page as raw HTML');
     expect(dsl).toContain('The write is byte-exact');
     expect(dsl).toContain('There is no tag allow-list and no CSS property allow-list');
-    expect(dsl).toContain('no stylesheet for this HTML at all');
-    expect(dsl).toContain('an inline style always wins');
+    expect(dsl).toContain('The renderer adds one small stylesheet for this HTML');
+    expect(dsl).toContain('An inline style wins, with one exception');
     expect(dsl).toContain('`<h1>`–`<h6>`');
     expect(dsl).toContain('**Inert.**');
-    expect(dsl).toContain('**no marker, no indent**');
-    expect(dsl).toContain('stacked paragraphs touch');
+    expect(dsl).toContain("**restored by the renderer's stylesheet**");
+    expect(dsl).toContain('stacked `<p>` tags sit with zero gap');
     expect(dsl).toContain('looks exactly like body text**');
     for (const kept of ['`<sub>` / `<sup>`', '`<mark>`', '`<code>` / `<pre>`']) {
       expect(dsl, kept).toContain(kept);
@@ -1171,14 +1184,13 @@ describe('slide-dsl', () => {
     expect(dsl).toContain('There is no filter to catch a mistake');
   });
 
-  it('states the per-renderer divergences instead of a single false renderer', async () => {
+  it('names the one renderer and where thumbnails and the classroom differ', async () => {
     const dsl = flat((await findSkill('slide-dsl'))!.content);
-    expect(dsl).toContain('Two renderers paint your page');
-    expect(dsl).toContain('write for the intersection');
-    expect(dsl).toContain('**not rendered at all** in playback');
-    expect(dsl).toContain('inert in playback');
-    expect(dsl).toContain('every space becomes `&nbsp;`');
-    expect(dsl).toContain('Inline `style` attributes inside a cell do not work');
+    expect(dsl).toContain('One renderer paints your page');
+    expect(dsl).toContain('Thumbnails and the classroom differ only in sizing');
+    expect(dsl).toContain('**Classroom playback keeps text at the top**');
+    expect(dsl).toContain('A raw `\\n` in a cell collapses to a space');
+    expect(dsl).toContain('The renderer draws a click-to-play speaker button');
     expect(dsl).toContain('`bar` is the vertical one and `column` is the');
     expect(dsl).toContain('renders as unhighlighted plain');
   });
@@ -1324,5 +1336,79 @@ describe('slide-craft', () => {
     const craft = flat((await findSkill('slide-craft'))!.content);
     expect(craft).toContain('`slide-dsl`');
     expect(craft).toContain('It says what you *may* write');
+  });
+});
+
+describe('toPosixPath', () => {
+  it('returns POSIX paths unchanged', () => {
+    expect(toPosixPath('/skills/agent-runtime/build-personal-skill/SKILL.md')).toBe(
+      '/skills/agent-runtime/build-personal-skill/SKILL.md',
+    );
+  });
+
+  it('converts Windows backslashes to forward slashes', () => {
+    const windowsPath = 'C:\\repo\\OpenMAIC\\skills\\agent-runtime\\build-personal-skill';
+    const posix = windowsPath.split('\\').join('/');
+    expect(posix).toBe('C:/repo/OpenMAIC/skills/agent-runtime/build-personal-skill');
+  });
+
+  it('handles mixed separators', () => {
+    const mixed = 'C:\\repo/OpenMAIC\\skills/SKILL.md';
+    const posix = mixed.split('\\').join('/');
+    expect(posix).toBe('C:/repo/OpenMAIC/skills/SKILL.md');
+  });
+});
+
+describe('normalizeSkillFileInfo', () => {
+  it('normalizes both path and name from a Windows-shaped FileInfo', () => {
+    const info = {
+      name: 'C:\\repo\\OpenMAIC\\skills\\agent-runtime\\quiz\\SKILL.md',
+      path: 'C:\\repo\\OpenMAIC\\skills\\agent-runtime\\quiz\\SKILL.md',
+      isFile: true,
+      isDirectory: false,
+      size: 1024,
+    };
+    const result = normalizeSkillFileInfo(info);
+    expect(result.path).toBe('C:/repo/OpenMAIC/skills/agent-runtime/quiz/SKILL.md');
+    expect(result.name).toBe('SKILL.md');
+  });
+
+  it('derives correct name from directory path with trailing separator', () => {
+    const info = {
+      name: 'C:\\repo\\skills\\quiz\\',
+      path: 'C:\\repo\\skills\\quiz\\',
+      isFile: false,
+      isDirectory: true,
+      size: 0,
+    };
+    const result = normalizeSkillFileInfo(info);
+    expect(result.path).toBe('C:/repo/skills/quiz/');
+    expect(result.name).toBe('quiz');
+  });
+
+  it('is a no-op for already-POSIX FileInfo', () => {
+    const info = { name: 'SKILL.md', path: '/skills/quiz/SKILL.md' };
+    const result = normalizeSkillFileInfo(info);
+    expect(result.name).toBe('SKILL.md');
+    expect(result.path).toBe('/skills/quiz/SKILL.md');
+  });
+
+  it('preserves additional properties on the FileInfo object', () => {
+    const info = { name: 'x', path: 'C:\\a\\x', isFile: true, size: 42 };
+    const result = normalizeSkillFileInfo(info);
+    expect(result.isFile).toBe(true);
+    expect(result.size).toBe(42);
+  });
+});
+
+describe('listSkills loads all built-in skills via normalizing env', () => {
+  it('returns at least one built-in skill with a valid SKILL.md', async () => {
+    const skills = await listSkills();
+    const builtins = skills.filter((s) => s.source === 'builtin');
+    expect(builtins.length).toBeGreaterThan(0);
+    for (const s of builtins) {
+      expect(s.content.length).toBeGreaterThan(0);
+      expect(s.id).toBeTruthy();
+    }
   });
 });

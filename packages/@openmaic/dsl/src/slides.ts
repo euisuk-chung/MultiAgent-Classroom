@@ -72,11 +72,17 @@ export enum ElementTypes {
  */
 export type GradientType = 'linear' | 'radial';
 export type GradientColor = {
+  /**
+   * Stop position in percent.
+   * @minimum 0
+   * @maximum 100
+   */
   pos: number;
   color: string;
 };
 export interface Gradient {
   type: GradientType;
+  /** @minItems 1 */
   colors: GradientColor[];
   rotate: number;
 }
@@ -97,6 +103,7 @@ export type LineStyleType = 'solid' | 'dashed' | 'dotted';
 export interface PPTElementShadow {
   h: number;
   v: number;
+  /** @minimum 0 */
   blur: number;
   color: string;
 }
@@ -112,6 +119,7 @@ export interface PPTElementShadow {
  */
 export interface PPTElementOutline {
   style?: LineStyleType;
+  /** @minimum 0 */
   width?: number;
   color?: string;
 }
@@ -159,7 +167,9 @@ export interface PPTBaseElement {
   top: number;
   lock?: boolean;
   groupId?: string;
+  /** @minimum 0 */
   width: number;
+  /** @minimum 0 */
   height: number;
   rotate: number;
   link?: PPTElementLink;
@@ -217,8 +227,13 @@ export interface PPTTextElement extends PPTBaseElement {
   defaultColor: string;
   outline?: PPTElementOutline;
   fill?: string;
+  /** @exclusiveMinimum 0 */
   lineHeight?: number;
   wordSpace?: number;
+  /**
+   * @minimum 0
+   * @maximum 1
+   */
   opacity?: number;
   shadow?: PPTElementShadow;
   paragraphSpace?: number;
@@ -345,6 +360,7 @@ export interface PPTImageElement extends PPTBaseElement {
   flipH?: boolean;
   flipV?: boolean;
   shadow?: PPTElementShadow;
+  /** @minimum 0 */
   radius?: number;
   colorMask?: string;
   imageType?: ImageType;
@@ -386,6 +402,7 @@ export interface ShapeText {
   defaultColor: string;
   /** @default "middle" */
   align: ShapeTextAlign;
+  /** @exclusiveMinimum 0 */
   lineHeight?: number;
   wordSpace?: number;
   paragraphSpace?: number;
@@ -440,6 +457,10 @@ export interface PPTShapeElement extends PPTBaseElement {
   gradient?: Gradient;
   pattern?: string;
   outline?: PPTElementOutline;
+  /**
+   * @minimum 0
+   * @maximum 1
+   */
   opacity?: number;
   flipH?: boolean;
   flipV?: boolean;
@@ -477,8 +498,13 @@ export type LinePoint = '' | 'arrow' | 'dot';
  *
  * cubic?: 三次曲线控制点位置（[[x1, y1], [x2, y2]]）
  */
-export interface PPTLineElement extends Omit<PPTBaseElement, 'height' | 'rotate'> {
+export interface PPTLineElement extends Omit<PPTBaseElement, 'width' | 'height' | 'rotate'> {
   type: 'line';
+  /**
+   * Stroke thickness in canvas units.
+   * @exclusiveMinimum 0
+   */
+  width: number;
   start: [number, number];
   end: [number, number];
   /** @default "solid" */
@@ -499,6 +525,47 @@ export type ChartType = 'bar' | 'column' | 'line' | 'pie' | 'ring' | 'area' | 'r
 export interface ChartOptions {
   lineSmooth?: boolean;
   stack?: boolean;
+  /** Plot category shares while retaining original data for labels and editing. */
+  percentStack?: boolean;
+}
+
+/** Explicit imported chart formatting; absent for legacy/authored charts. */
+export type ChartFill =
+  | string
+  | {
+      type: 'linear';
+      x: number;
+      y: number;
+      x2: number;
+      y2: number;
+      colorStops: { offset: number; color: string }[];
+    };
+export interface ImportedChartAxis {
+  show?: boolean;
+  gridlines?: boolean;
+  gridlineColor?: string;
+  lineColor?: string;
+  lineVisible?: boolean;
+  labelVisible?: boolean;
+  labelColor?: string;
+  labelFontSize?: number; // canvas units (import adapter uses points before scaling)
+  labelBold?: boolean;
+  min?: number;
+  max?: number;
+  majorUnit?: number;
+  numberFormat?: string;
+}
+export interface ImportedChartStyle {
+  series: {
+    fill?: ChartFill;
+    pointFills?: Record<string, ChartFill>;
+    pointImages?: Record<string, string>;
+    showValue?: boolean;
+  }[];
+  categoryAxis?: ImportedChartAxis;
+  valueAxis?: ImportedChartAxis;
+  gapWidth?: number;
+  plotArea?: { x: number; y: number; w: number; h: number };
 }
 
 export interface ChartData {
@@ -534,6 +601,7 @@ export interface PPTChartElement extends PPTBaseElement {
   chartType: ChartType;
   data: ChartData;
   options?: ChartOptions;
+  importedStyle?: ImportedChartStyle;
   outline?: PPTElementOutline;
   themeColors: string[];
   textColor?: string;
@@ -814,6 +882,7 @@ export interface PPTCodeElement extends PPTBaseElement {
   lines: CodeLine[];
   fileName?: string;
   showLineNumbers?: boolean;
+  /** @exclusiveMinimum 0 */
   fontSize?: number;
 }
 

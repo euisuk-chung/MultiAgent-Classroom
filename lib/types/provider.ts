@@ -23,8 +23,10 @@ export type BuiltInProviderId =
   | 'grok'
   | 'tencent-hunyuan'
   | 'xiaomi'
+  | 'tokendance'
   | 'lemonade'
-  | 'ollama';
+  | 'ollama'
+  | 'chatgpt-plan';
 
 /**
  * Provider ID (built-in or custom)
@@ -47,7 +49,17 @@ export type ThinkingControlType =
   | 'budget-only';
 
 export type ThinkingMode = 'default' | 'disabled' | 'enabled' | 'auto';
-export type ThinkingEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const THINKING_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+] as const;
+export type ThinkingEffort = (typeof THINKING_EFFORTS)[number];
 export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
 
 export type ThinkingRequestAdapter =
@@ -176,6 +188,20 @@ export interface ProviderConfig {
    */
   alternateBaseUrls?: { label: string; url: string }[];
   requiresApiKey: boolean;
+  /**
+   * The server signs in to an account for this provider and builds its models
+   * itself (`lib/server/model-config/server-adapters.ts`): `getModel` refuses
+   * it, and settings show the account's sign-in instead of a key and endpoint.
+   */
+  serverAdapter?: {
+    /** Where the account owner reviews the account's usage. */
+    usageUrl: string;
+  };
+  /**
+   * The provider keeps no state between requests, so a tool follow-up sends
+   * the earlier reasoning items back (`preservesReasoning`).
+   */
+  replaysReasoning?: true;
   icon?: string;
   models: ModelInfo[];
 }
@@ -190,4 +216,16 @@ export interface ModelConfig {
   baseUrl?: string;
   proxy?: string; // Optional: HTTP proxy URL for this provider
   providerType?: ProviderType; // Optional: for custom providers on server-side
+  /**
+   * Whether the call needs a key, when the caller's configuration says so
+   * (a self-hosted OpenAI-compatible server needs none, although the
+   * registry entry it rides on does). Omitted: the registry decides.
+   */
+  requiresApiKey?: boolean;
+  /**
+   * Optional server-side fetch implementation used for the model's outbound
+   * requests (e.g. a wrapper that re-validates redirect hops). When omitted the
+   * global fetch is used. Never set by client-side consumers.
+   */
+  fetchImpl?: typeof fetch;
 }

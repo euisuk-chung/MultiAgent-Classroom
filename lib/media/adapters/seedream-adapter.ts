@@ -5,13 +5,10 @@
  * Endpoint: https://ark.cn-beijing.volces.com/api/v3/images/generations
  *
  * Supported models:
- * - doubao-seedream-5-0-260128  (latest / Lite, text2img + img2img + multi-ref + group)
- * - doubao-seedream-5-0-lite-260128  (explicit Lite alias)
- * - doubao-seedream-4-5-251128
- * - doubao-seedream-4-0-250828
- * - doubao-seedream-3-0-t2i-250415
+ * - doubao-seedream-5-5-261028
+ * - doubao-seedream-4-0-260415
  *
- * API docs: https://www.volcengine.com/docs/6791/1399028
+ * API docs: https://docs.volcengine.com/docs/ark/image-generation-api
  */
 
 import type {
@@ -19,41 +16,35 @@ import type {
   ImageGenerationOptions,
   ImageGenerationResult,
 } from '../types';
+import { mediaFetchFor } from '../media-fetch';
 import { probeAuth } from '../probe-auth';
+import { assertNotRedirected } from '../redirect-guard';
 import { requireModel } from '../require-model';
+import { appAttributionHeaders } from '@/lib/config/app-attribution';
 
-const DEFAULT_MODEL = 'doubao-seedream-5-0-260128';
+const DEFAULT_MODEL = 'doubao-seedream-5-5-261028';
 const DEFAULT_BASE_URL = 'https://ark.cn-beijing.volces.com';
 
 /**
  * Resolves the Ark API root. A bare host (e.g. the default
  * `https://ark.cn-beijing.volces.com`) gets the standard `/api/v3` appended; a
  * baseUrl that already carries an `/api/...` path (e.g. a token plan's
- * `https://ark.cn-beijing.volces.com/api/plan/v3`) is used verbatim. Trailing
- * slashes are trimmed.
+ * `https://ark.cn-beijing.volces.com/api/plan/v3`) or ends in a version segment
+ * (e.g. a gateway route such as `https://gateway.example/ark/v3`) is used
+ * verbatim. Trailing slashes are trimmed.
  */
 function resolveArkRoot(baseUrl: string): string {
   const trimmed = baseUrl.replace(/\/+$/, '');
-  return /\/api\//.test(trimmed) ? trimmed : `${trimmed}/api/v3`;
+  return /\/api\//.test(trimmed) || /\/v\d+$/.test(trimmed) ? trimmed : `${trimmed}/api/v3`;
 }
 
 /**
- * Map our aspect ratio + size to Seedream size format "WxH".
- * Seedream requires minimum 3,686,400 pixels total.
- * Common sizes: 2048x2048 (2K), 2560x1440 (16:9), 1920x1920.
+ * Seedream's `size`: the width x height the request was sized to (checked
+ * against the model's limits before the call), or the 2K size tier when it
+ * names none.
  */
 function resolveSeedreamSize(options: ImageGenerationOptions): string {
-  if (options.width && options.height) {
-    // Ensure minimum pixel count (3,686,400)
-    const pixels = options.width * options.height;
-    if (pixels < 3_686_400) {
-      // Scale up proportionally
-      const scale = Math.ceil(Math.sqrt(3_686_400 / pixels));
-      return `${options.width * scale}x${options.height * scale}`;
-    }
-    return `${options.width}x${options.height}`;
-  }
-  // Default to 2K for quality
+  if (options.width && options.height) return `${options.width}x${options.height}`;
   return '2K';
 }
 
@@ -65,15 +56,17 @@ export async function testSeedreamConnectivity(
   config: ImageGenerationConfig,
 ): Promise<{ success: boolean; message: string }> {
   const baseUrl = config.baseUrl || DEFAULT_BASE_URL;
+  const url = `${resolveArkRoot(baseUrl)}/images/generations`;
   return probeAuth({
     providerName: 'Seedream',
     request: () =>
-      fetch(`${resolveArkRoot(baseUrl)}/images/generations`, {
+      mediaFetchFor(config)(url, {
         method: 'POST',
         redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiKey}`,
+          ...appAttributionHeaders(url),
         },
         body: JSON.stringify({
           model: config.model || DEFAULT_MODEL,
@@ -90,11 +83,14 @@ export async function generateWithSeedream(
 ): Promise<ImageGenerationResult> {
   const baseUrl = config.baseUrl || DEFAULT_BASE_URL;
 
-  const response = await fetch(`${resolveArkRoot(baseUrl)}/images/generations`, {
+  const url = `${resolveArkRoot(baseUrl)}/images/generations`;
+  const response = await mediaFetchFor(config)(url, {
     method: 'POST',
+    redirect: 'manual',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.apiKey}`,
+      ...appAttributionHeaders(url),
     },
     body: JSON.stringify({
       model: requireModel(config.model, 'Seedream'),
@@ -103,6 +99,8 @@ export async function generateWithSeedream(
       watermark: false,
     }),
   });
+
+  assertNotRedirected(response, 'Seedream');
 
   if (!response.ok) {
     const text = await response.text();

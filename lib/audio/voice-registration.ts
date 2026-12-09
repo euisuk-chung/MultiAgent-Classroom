@@ -10,6 +10,8 @@
  */
 
 import type { VoiceDesign } from '@/lib/audio/voice-design';
+import type { AccountVoice } from '@/lib/audio/types';
+import { minimaxVoiceRegistrationAdapter } from '@/lib/audio/minimax-voice-registration';
 import { qwenVoiceCloneRegistrationAdapter } from '@/lib/audio/qwen-voice-clone-registration';
 import { voxcpmVoiceRegistrationAdapter } from '@/lib/audio/voxcpm-registration';
 
@@ -18,9 +20,25 @@ export interface VoiceRegistrationConfig {
   baseUrl: string;
   apiKey?: string;
   model?: string;
+  /**
+   * `true` pins a client-supplied BYOK `baseUrl` to the strict public policy;
+   * unset falls back to the process-wide `ALLOW_LOCAL_NETWORKS` behavior.
+   */
+  publicOnly?: boolean;
+  /**
+   * `true` for a server-configured provider: its `baseUrl` may be on a local
+   * network without ALLOW_LOCAL_NETWORKS.
+   */
+  managed?: boolean;
 }
 
 export interface VoiceRegistrationAdapter {
+  /** Speech voices that the caller's provider account can use. */
+  listVoices?(cfg: VoiceRegistrationConfig, signal?: AbortSignal): Promise<AccountVoice[]>;
+  /** Provider wire name used for enrollment identity; omitted adapters send the name unchanged. */
+  normalizeRegistrationName?(name: string): string;
+  /** Minimum reference duration in seconds; omitted adapters use the shared minimum. */
+  minReferenceDurationSeconds?: number;
   /** Whether registration is available for this provider given its options (e.g. backend kind). */
   supportsRegistration(options?: Record<string, unknown>): boolean;
   /** Whether the adapter can synthesize its own reference clip from a voice design. */
@@ -32,6 +50,14 @@ export interface VoiceRegistrationAdapter {
    * whether (and how) to honor it. `undefined` when registration is model-less.
    */
   resolveRegistrationModel(clientModel?: string): string | undefined;
+  /** Local saved-voice preflight only: no network work or model authorization. */
+  assertVoiceCompatible?(voiceId: string, configuredVoices?: readonly { id: string }[]): void;
+  /**
+   * The target a saved voice must have been enrolled for, when the provider
+   * binds saved voices to one: a model id, safe to show clients. Settings use
+   * it to mark saved voices that need cloning again before anything is played.
+   */
+  cloneTarget?(): string;
   /** Whether `voiceId` is registered, or `unknown` when the lookup is inconclusive. */
   voiceExists(
     cfg: VoiceRegistrationConfig,
@@ -50,7 +76,12 @@ export interface VoiceRegistrationAdapter {
     signal?: AbortSignal,
   ): Promise<string>;
   /** Delete a provider-side registered voice, when supported. */
-  deleteVoice?(cfg: VoiceRegistrationConfig, voiceId: string, signal?: AbortSignal): Promise<void>;
+  deleteVoice?(
+    cfg: VoiceRegistrationConfig,
+    voiceId: string,
+    signal?: AbortSignal,
+    kind?: Exclude<AccountVoice['kind'], 'system'>,
+  ): Promise<void>;
   /** Synthesize the voice design once into a reference clip. */
   bootstrapReferenceClip(
     cfg: VoiceRegistrationConfig,
@@ -61,6 +92,7 @@ export interface VoiceRegistrationAdapter {
 
 /** providerId → adapter. The only seam to touch when adding a provider. */
 const VOICE_REGISTRATION_ADAPTERS: Record<string, VoiceRegistrationAdapter> = {
+  'minimax-tts': minimaxVoiceRegistrationAdapter,
   'qwen-tts': qwenVoiceCloneRegistrationAdapter,
   'voxcpm-tts': voxcpmVoiceRegistrationAdapter,
 };

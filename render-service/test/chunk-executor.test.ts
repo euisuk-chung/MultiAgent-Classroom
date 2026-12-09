@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChunkExecutorError,
   createRenderPlan,
@@ -19,6 +19,7 @@ const scratch: string[] = [];
 const options = { fps: 30, quality: 'draft', format: 'mp4' } as const;
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(scratch.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
@@ -61,11 +62,14 @@ async function fakePlan(
   planDir: string,
 ): Promise<PlanResult> {
   await mkdir(join(planDir, 'meta'), { recursive: true });
+  await writeFile(join(planDir, 'plan.json'), JSON.stringify({ hasAudio: false }));
   await mkdir(join(planDir, 'compiled', 'assets', 'fonts'), { recursive: true });
   await writeFile(join(planDir, 'compiled', 'index.html'), '<html></html>');
   await writeFile(join(planDir, 'compiled', 'assets', 'fonts', 'test.woff2'), 'font');
   await writeFile(
     join(planDir, 'meta', 'encoder.json'),
+    // Match the producer snapshot contract: only PRODUCER_RUNTIME_* and
+    // PRODUCER_RENDER_* values are persisted in encoder.json.runtimeEnv.
     JSON.stringify({ runtimeEnv: { PRODUCER_RUNTIME_TEST: '1' } }),
   );
   await writeFile(
@@ -128,6 +132,142 @@ function deps(overrides: Partial<ChunkExecutorDependencies> = {}): ChunkExecutor
 }
 
 describe('local bounded chunk executor', () => {
+  it('answers Producer font lookups offline under the egress lockdown', async () => {
+    vi.stubEnv('RENDER_EGRESS_LOCKDOWN_ACTIVE', 'true');
+    const request = { ...setup(), options };
+    await materializeProject(request.projectDir);
+    const authored = await readFile(join(request.projectDir, 'index.html'), 'utf8');
+    const seen: unknown[] = [];
+    const lookups: number[] = [];
+    const google = 'https://fonts.googleapis.com/css2?family=';
+    await createRenderPlan(
+      { ...request, onFontFallback: (fallback) => seen.push(fallback) },
+      {
+        plan: async (dir, config, planDir) => {
+          expect(config).toMatchObject({ failClosedFontFetch: false, rejectOnSystemFonts: true });
+          for (const family of ['LXGW%20WenKai', 'Calibri', 'MissingFace']) {
+            lookups.push((await fetch(`${google}${family}:ital,wght@0,400`)).status);
+          }
+          lookups.push((await fetch('https://fonts.gstatic.com/s/inter/v1/face.woff2')).status);
+          expect(await readFile(join(dir, 'index.html'), 'utf8')).toBe(authored);
+          const result = await fakePlan(dir, config, planDir);
+          // Producer embeds a bundled face under an alias such as Calibri.
+          await writeFile(
+            join(planDir, 'compiled', 'index.html'),
+            '<style>@font-face { font-family: "Calibri"; src: url("data:,") }</style>',
+          );
+          return result;
+        },
+      },
+    );
+    expect(lookups).toEqual([404, 404, 404, 404]);
+    expect(seen).toEqual([{ families: ['LXGW WenKai', 'MissingFace'] }]);
+  });
+
+  it('leaves font lookups to Producer when egress is open', async () => {
+    const request = { ...setup(), options };
+    await materializeProject(request.projectDir);
+    const seen: unknown[] = [];
+    const online = vi.fn(async () => new Response('css', { status: 200 }));
+    vi.stubGlobal('fetch', online);
+    try {
+      await createRenderPlan(
+        { ...request, onFontFallback: (fallback) => seen.push(fallback) },
+        {
+          plan: async (dir, config, planDir) => {
+            expect(config).toMatchObject({ failClosedFontFetch: false });
+            const response = await fetch('https://fonts.googleapis.com/css2?family=Kanit');
+            expect(response.status).toBe(200);
+            return fakePlan(dir, config, planDir);
+          },
+        },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(online).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual([]);
+  });
+
+  it.each(['audio.m4a', 'audio.aac', null])(
+    'passes the plan audio artifact %s to assembly',
+    async (filename) => {
+      const paths = setup();
+      await materializeProject(paths.projectDir);
+      let assembledAudio: string | null | undefined;
+      const dependencies = deps();
+      const assemble = dependencies.assemble!;
+      await executeRenderChunks(
+        { ...paths, options },
+        deps({
+          plan: async (...args) => {
+            const result = await fakePlan(...args);
+            await writeFile(
+              join(paths.planDir, 'plan.json'),
+              JSON.stringify({ hasAudio: filename !== null }),
+            );
+            if (filename) await writeFile(join(paths.planDir, filename), 'mixed-audio');
+            return result;
+          },
+          assemble: async (...args) => {
+            assembledAudio = args[2];
+            return assemble(...args);
+          },
+        }),
+      );
+      expect(assembledAudio).toBe(filename ? join(paths.planDir, filename) : null);
+    },
+  );
+
+  it('rejects a plan whose declared audio artifact is missing before assembly', async () => {
+    const paths = setup();
+    await materializeProject(paths.projectDir);
+    let assembled = false;
+    await expect(
+      executeRenderChunks(
+        { ...paths, options },
+        deps({
+          plan: async (...args) => {
+            const result = await fakePlan(...args);
+            await writeFile(join(paths.planDir, 'plan.json'), JSON.stringify({ hasAudio: true }));
+            return result;
+          },
+          assemble: async () => {
+            assembled = true;
+            throw new Error('Assembly should not be called');
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: 'assembly_failed',
+      message: expect.stringContaining('audio artifact is missing'),
+    });
+    expect(assembled).toBe(false);
+  });
+
+  it('ignores stale audio from a failed planning attempt when the current plan has no audio', async () => {
+    const paths = setup();
+    await materializeProject(paths.projectDir);
+    let assembledAudio: string | null | undefined;
+    const dependencies = deps();
+    const assemble = dependencies.assemble!;
+    await executeRenderChunks(
+      { ...paths, options },
+      deps({
+        plan: async (...args) => {
+          const result = await fakePlan(...args);
+          await writeFile(join(paths.planDir, 'audio.m4a'), 'stale-audio');
+          return result;
+        },
+        assemble: async (...args) => {
+          assembledAudio = args[2];
+          return assemble(...args);
+        },
+      }),
+    );
+    expect(assembledAudio).toBeNull();
+  });
+
   it('terminates a real child worker on deadline without crashing the parent', async () => {
     const controller = new AbortController();
     const fixture = join(
@@ -175,7 +315,12 @@ describe('local bounded chunk executor', () => {
     let active = 0;
     let peak = 0;
     let calls = 0;
+    let plans = 0;
     const dependencies = deps({
+      plan: async (...args) => {
+        plans += 1;
+        return fakePlan(...args);
+      },
       onChunkStarted: async () => {
         active += 1;
         peak = Math.max(peak, active);
@@ -211,6 +356,59 @@ describe('local bounded chunk executor', () => {
       dependencies,
     );
     expect(calls).toBe(3);
+    expect(plans).toBe(1);
+  });
+
+  it('propagates the one-worker cap into chunk capture sizing and restores the environment', async () => {
+    const paths = setup();
+    await materializeProject(paths.projectDir);
+    const previousMaxWorkers = process.env.PRODUCER_MAX_WORKERS;
+    const previousMinParallelFrames = process.env.PRODUCER_MIN_PARALLEL_FRAMES;
+    process.env.PRODUCER_MAX_WORKERS = '7';
+    process.env.PRODUCER_MIN_PARALLEL_FRAMES = '120';
+    let planEnvironment: { maxWorkers?: string; minParallelFrames?: string } | undefined;
+    const observed: Array<{ maxWorkers?: string; minParallelFrames?: string }> = [];
+    const renderChunk = deps().renderChunk!;
+
+    try {
+      await executeRenderChunks(
+        { ...paths, options, chunkCount: 3, chunkWorkers: 1, maxParallelChunks: 2 },
+        deps({
+          plan: async (...args) => {
+            planEnvironment = {
+              maxWorkers: process.env.PRODUCER_MAX_WORKERS,
+              minParallelFrames: process.env.PRODUCER_MIN_PARALLEL_FRAMES,
+            };
+            return fakePlan(...args);
+          },
+          renderChunk: async (...args) => {
+            observed.push({
+              maxWorkers: process.env.PRODUCER_MAX_WORKERS,
+              minParallelFrames: process.env.PRODUCER_MIN_PARALLEL_FRAMES,
+            });
+            return renderChunk(...args);
+          },
+        }),
+      );
+
+      expect(planEnvironment).toEqual({
+        maxWorkers: '1',
+        minParallelFrames: String(Number.MAX_SAFE_INTEGER),
+      });
+      expect(observed).toEqual(
+        Array.from({ length: 3 }, () => ({
+          maxWorkers: '1',
+          minParallelFrames: String(Number.MAX_SAFE_INTEGER),
+        })),
+      );
+      expect(process.env.PRODUCER_MAX_WORKERS).toBe('7');
+      expect(process.env.PRODUCER_MIN_PARALLEL_FRAMES).toBe('120');
+    } finally {
+      if (previousMaxWorkers === undefined) delete process.env.PRODUCER_MAX_WORKERS;
+      else process.env.PRODUCER_MAX_WORKERS = previousMaxWorkers;
+      if (previousMinParallelFrames === undefined) delete process.env.PRODUCER_MIN_PARALLEL_FRAMES;
+      else process.env.PRODUCER_MIN_PARALLEL_FRAMES = previousMinParallelFrames;
+    }
   });
 
   it('drains sibling chunks after one worker fails', async () => {

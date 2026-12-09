@@ -16,8 +16,33 @@ const plugins = [
   commonjs(),
   json(),
   typescript({ tsconfig: './tsconfig.json' }),
-  terser(),
-  globals(),
+  {
+    name: 'pdfjs-worker-runtime-import',
+    renderDynamicImport({ moduleId, targetModuleId }) {
+      // PDF.js can load its already configured worker URL as a module when
+      // a real Worker cannot start. Leave that URL to the runtime in a
+      // second bundling pass such as Next.js, just as PDF.js does upstream.
+      if (
+        targetModuleId === null &&
+        /[/\\]pdfjs-dist[/\\]legacy[/\\]build[/\\]pdf\.mjs$/.test(moduleId)
+      ) {
+        return {
+          left: 'import(/* webpackIgnore: true */ /* turbopackIgnore: true */ ',
+          right: ')',
+        };
+      }
+      return null;
+    },
+  },
+  terser({ format: { comments: /webpackIgnore|turbopackIgnore/ } }),
+  globals({
+    dirname: false,
+    filename: false,
+    // @openmaic/dsl ships browser-safe ES2022 and never needs Node global
+    // shims. This plugin re-parses any module mentioning `global`/`process`
+    // with an old acorn that predates `??`, so keep it off the dsl build.
+    exclude: [/[\\/]@openmaic[\\/]dsl[\\/]dist[\\/]/],
+  }),
   builtins(),
 ];
 
@@ -28,8 +53,10 @@ const createConfig = (output) => ({
   plugins,
 });
 
-export default [
+const builds = [
   createConfig({ file: 'dist/index.umd.js', format: 'umd', name: 'pptxtojsonPro' }),
   createConfig({ file: 'dist/index.cjs', format: 'cjs' }),
   createConfig({ file: 'dist/index.js', format: 'es' }),
 ];
+
+export default builds;

@@ -6,6 +6,7 @@ import {
   reduceOwnerStreamSignal,
   relativeBucket,
   runningSessionStageIds,
+  sessionRowMark,
   type OwnerSessionEvent,
   type ProHomeSessionItem,
 } from '@/lib/workbench/pro-home-data';
@@ -190,11 +191,19 @@ describe('owner session event projection', () => {
         phase: 'live',
         type: 'session_cancel_requested',
       }),
+      event({
+        id: '90071992547409936',
+        sessionId: 'missing',
+        ts: 305,
+        phase: 'live',
+        type: 'session_title',
+        title: 'Generated title',
+      }),
     ];
 
     expect(
       unknownEvents.map((ownerEvent) => reduceOwnerSessionEvent([], ownerEvent).needsFullFetch),
-    ).toEqual([true, true, true, true, true]);
+    ).toEqual([true, true, true, true, true, true]);
   });
 
   it('removes a deleted row without disturbing its neighbours', () => {
@@ -236,6 +245,78 @@ describe('owner session event projection', () => {
       stageId: 'course-reassigned',
       updatedAt: 500,
     });
+  });
+
+  it('sets and clears a title through the owner projection', () => {
+    const source = [session('active', { title: 'Old title', updatedAt: 200 })];
+    const renamed = reduceOwnerSessionEvent(
+      source,
+      event({
+        id: '43',
+        sessionId: 'active',
+        ts: 300,
+        phase: 'live',
+        type: 'session_title',
+        title: 'New title',
+      }),
+    );
+    const cleared = reduceOwnerSessionEvent(
+      renamed.sessions,
+      event({
+        id: '44',
+        sessionId: 'active',
+        ts: 400,
+        phase: 'backlog',
+        type: 'session_title',
+        title: null,
+      }),
+    );
+
+    expect(renamed.sessions[0]).toEqual({ ...source[0], title: 'New title', updatedAt: 300 });
+    expect(cleared.sessions[0]).toEqual({ ...source[0], title: null, updatedAt: 400 });
+  });
+
+  it('treats a title change as recent rail activity', () => {
+    const source = [
+      session('newer', { updatedAt: 250 }),
+      session('renamed', { title: 'Old title', updatedAt: 200 }),
+    ];
+    const result = reduceOwnerSessionEvent(
+      source,
+      event({
+        id: '45',
+        sessionId: 'renamed',
+        ts: 300,
+        phase: 'live',
+        type: 'session_title',
+        title: 'New title',
+      }),
+    );
+
+    expect(result.needsFullFetch).toBe(false);
+    expect(result.sessions.map((item) => item.id)).toEqual(['renamed', 'newer']);
+    expect(result.sessions[0]).toEqual({ ...source[1], title: 'New title', updatedAt: 300 });
+  });
+
+  it.each([
+    { relation: 'older than', eventTimestamp: 499 },
+    { relation: 'from the same millisecond as', eventTimestamp: 500 },
+  ])('ignores a title projection $relation the matching owner snapshot', ({ eventTimestamp }) => {
+    const source = [session('active', { title: 'Newest title', updatedAt: 500 })];
+    const result = reduceOwnerSessionEvent(
+      source,
+      event({
+        id: '45',
+        sessionId: 'active',
+        ts: eventTimestamp,
+        phase: 'backlog',
+        type: 'session_title',
+        title: 'Stale title',
+      }),
+    );
+
+    expect(result).toEqual({ sessions: source, needsFullFetch: false });
+    expect(result.sessions).toBe(source);
   });
 
   it('treats degraded catch-up as non-authoritative and initializes only once after recovery', () => {
@@ -290,5 +371,118 @@ describe('sidebar relative timestamps', () => {
     expect(relativeBucket(0, now)).toBeNull();
     expect(relativeBucket(Number.NaN, now)).toBeNull();
     expect(relativeBucket(-1, now)).toBeNull();
+  });
+});
+
+describe('awaiting an answer', () => {
+  const statusEvent = (
+    sessionId: string,
+    status: ProHomeSessionItem['status'],
+    awaitingAnswer?: boolean,
+  ): OwnerSessionEvent => ({
+    id: '77',
+    sessionId,
+    ts: 900,
+    phase: 'live',
+    type: 'session_status',
+    status,
+    attempt: 0,
+    ...(awaitingAnswer === undefined ? {} : { awaitingAnswer }),
+  });
+
+  it('takes the flag from a status summary and drops it on any later status without it', () => {
+    const asked = reduceOwnerSessionEvent(
+      [session('a', { status: 'running' })],
+      statusEvent('a', 'succeeded', true),
+    );
+    expect(asked.sessions[0]).toMatchObject({ status: 'succeeded', awaitingAnswer: true });
+
+    const answered = reduceOwnerSessionEvent(asked.sessions, statusEvent('a', 'queued'));
+    expect(answered.sessions[0]?.status).toBe('queued');
+    expect(answered.sessions[0]).not.toHaveProperty('awaitingAnswer');
+
+    const settledWithoutAsking = reduceOwnerSessionEvent(
+      answered.sessions,
+      statusEvent('a', 'succeeded'),
+    );
+    expect(settledWithoutAsking.sessions[0]).not.toHaveProperty('awaitingAnswer');
+  });
+
+  it('never lets a live status carry the flag, even if a summary claims it', () => {
+    const result = reduceOwnerSessionEvent(
+      [session('a', { status: 'succeeded', awaitingAnswer: true })],
+      statusEvent('a', 'running', true),
+    );
+    expect(result.sessions[0]).not.toHaveProperty('awaitingAnswer');
+  });
+
+  it('overlays the attached fold: a fresh question marks the row, an answer clears it at once', () => {
+    const rows = [session('a', { status: 'running' }), session('b', { status: 'succeeded' })];
+    const attached = { paneId: 'a', attachedId: 'a' } as const;
+
+    // The question card and session_end reach the fold before the owner summary.
+    const asked = reconcileAttachedSessionStatus(rows, {
+      ...attached,
+      status: 'succeeded',
+      awaitingAnswer: true,
+    });
+    expect(asked[0]).toMatchObject({ status: 'succeeded', awaitingAnswer: true });
+    expect(asked[1]).toBe(rows[1]);
+
+    // Same fold, same answer: nothing to change.
+    expect(
+      reconcileAttachedSessionStatus(asked, {
+        ...attached,
+        status: 'succeeded',
+        awaitingAnswer: true,
+      }),
+    ).toBe(asked);
+
+    // The teacher answers in the chat: the card is answered before any run starts.
+    const answered = reconcileAttachedSessionStatus(asked, {
+      ...attached,
+      status: 'succeeded',
+      awaitingAnswer: false,
+    });
+    expect(answered[0]?.status).toBe('succeeded');
+    expect(answered[0]).not.toHaveProperty('awaitingAnswer');
+  });
+
+  it('keeps the row’s own flag while the fold has no verdict, and clears it under a live fold', () => {
+    const rows = [session('a', { status: 'succeeded', awaitingAnswer: true })];
+    expect(
+      reconcileAttachedSessionStatus(rows, {
+        paneId: 'a',
+        attachedId: 'a',
+        status: 'succeeded',
+      }),
+    ).toBe(rows);
+    const resumed = reconcileAttachedSessionStatus(rows, {
+      paneId: 'a',
+      attachedId: 'a',
+      status: 'running',
+      awaitingAnswer: true,
+    });
+    expect(resumed[0]?.status).toBe('running');
+    expect(resumed[0]).not.toHaveProperty('awaitingAnswer');
+    // A detached or other-pane fold lends nothing.
+    expect(
+      reconcileAttachedSessionStatus(rows, {
+        paneId: 'a',
+        attachedId: 'b',
+        status: 'succeeded',
+        awaitingAnswer: false,
+      }),
+    ).toBe(rows);
+  });
+
+  it('orders the row mark: running, then awaiting, then failed, then the time', () => {
+    expect(sessionRowMark({ status: 'running', awaitingAnswer: true })).toBe('running');
+    expect(sessionRowMark({ status: 'queued' })).toBe('queued');
+    expect(sessionRowMark({ status: 'failed', awaitingAnswer: true })).toBe('awaiting');
+    expect(sessionRowMark({ status: 'cancelled', awaitingAnswer: true })).toBe('awaiting');
+    expect(sessionRowMark({ status: 'failed' })).toBe('failed');
+    expect(sessionRowMark({ status: 'succeeded' })).toBeNull();
+    expect(sessionRowMark({ status: 'cancelled' })).toBeNull();
   });
 });

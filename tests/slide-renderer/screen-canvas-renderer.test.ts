@@ -1,12 +1,16 @@
 import { createElement, type ComponentType, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { parseHTML } from 'linkedom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SceneProvider, type SceneDataController } from '@/lib/contexts/scene-context';
 import { MediaStageProvider } from '@/lib/contexts/media-stage-context';
-import { PlaybackScreenCanvas } from '@/components/slide-renderer/Editor/ScreenCanvas';
-import { getPlaybackImageState } from '@/components/slide-renderer/Editor/RendererScreenCanvas';
+import {
+  RendererScreenCanvas,
+  getPlaybackImageState,
+} from '@/components/slide-renderer/Editor/RendererScreenCanvas';
 import type { SlideContent } from '@/lib/types/stage';
 import { useMediaGenerationStore } from '@/lib/store/media-generation';
+import { setModelSettingsViewForTests } from '../helpers/model-settings-view';
 
 vi.mock('@/lib/hooks/use-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key }),
@@ -54,46 +58,21 @@ const TestSceneProvider = SceneProvider as ComponentType<{
   children?: ReactNode;
 }>;
 
-describe('PlaybackScreenCanvas', () => {
-  const flag = 'NEXT_PUBLIC_MAIC_PLAYBACK_RENDERER_ENABLED';
-  let original: string | undefined;
-
+describe('RendererScreenCanvas', () => {
   beforeEach(() => {
-    original = process.env[flag];
     useMediaGenerationStore.setState({ tasks: {} });
   });
 
   afterEach(() => {
-    if (original === undefined) {
-      delete process.env[flag];
-    } else {
-      process.env[flag] = original;
-    }
+    setModelSettingsViewForTests(null);
   });
 
-  it('uses the legacy playback renderer by default', () => {
-    delete process.env[flag];
-
+  it('renders playback through @openmaic/renderer', () => {
     const html = renderToStaticMarkup(
       createElement(
         TestSceneProvider,
         { controller: controller as SceneDataController },
-        createElement(PlaybackScreenCanvas),
-      ),
-    );
-
-    expect(html).toContain('class="screen-element"');
-    expect(html).toContain('id="screen-element-title-1"');
-    expect(html).not.toContain('class="slide-element"');
-  });
-
-  it('uses @openmaic/renderer when the playback renderer flag is enabled', () => {
-    process.env[flag] = 'true';
-    const html = renderToStaticMarkup(
-      createElement(
-        TestSceneProvider,
-        { controller: controller as SceneDataController },
-        createElement(PlaybackScreenCanvas),
+        createElement(RendererScreenCanvas),
       ),
     );
 
@@ -101,8 +80,99 @@ describe('PlaybackScreenCanvas', () => {
     expect(html).toContain('id="screen-element-title-1"');
   });
 
-  it('renders an untracked generated placeholder as pending in renderer playback mode', () => {
-    process.env[flag] = 'true';
+  it('keeps shape-label padding and paragraph spacing in playback', () => {
+    const shapeController: SceneDataController<SlideContent> = {
+      ...controller,
+      getSnapshot: () => ({
+        ...content,
+        canvas: {
+          ...content.canvas,
+          elements: [
+            {
+              id: 'shape-1',
+              type: 'shape',
+              left: 24,
+              top: 32,
+              width: 160,
+              height: 100,
+              rotate: 0,
+              path: 'M0 0 L160 0 L160 100 Z',
+              viewBox: [160, 100],
+              fixedRatio: false,
+              fill: '#eeeeee',
+              text: {
+                content: '<p>First</p><p>Second</p>',
+                align: 'middle',
+                defaultFontName: 'Arial',
+                defaultColor: '#111111',
+                paragraphSpace: 12,
+              },
+            },
+          ],
+        },
+      }),
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(
+        TestSceneProvider,
+        { controller: shapeController as SceneDataController },
+        createElement(RendererScreenCanvas),
+      ),
+    );
+    const { document } = parseHTML(html);
+    const label = document.querySelector('.shape-text');
+    const prose = document.querySelector('.shape-text .slide-renderer-prose');
+    expect(label?.getAttribute('style')).toContain('padding:10px');
+    expect(label?.getAttribute('style')).toContain('line-height:1.625');
+    expect(prose?.getAttribute('style')).toContain('--paragraphSpace:12px');
+    expect(document.querySelector('style')?.textContent).toContain('.slide-renderer-prose p');
+  });
+
+  it('renders playback videos inline for mobile browsers', () => {
+    const videoContent: SlideContent = {
+      ...content,
+      canvas: {
+        ...content.canvas,
+        elements: [
+          {
+            id: 'video-1',
+            type: 'video',
+            left: 24,
+            top: 32,
+            width: 320,
+            height: 180,
+            rotate: 0,
+            src: 'video.mp4',
+            autoplay: false,
+          },
+        ],
+      },
+    };
+    const videoController: SceneDataController<SlideContent> = {
+      ...controller,
+      getSnapshot: () => videoContent,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(
+        TestSceneProvider,
+        { controller: videoController as SceneDataController },
+        createElement(RendererScreenCanvas),
+      ),
+    );
+
+    expect(html).toMatch(/<video[^>]*playsinline/i);
+  });
+
+  // With image generation off — the default — an untracked generated
+  // placeholder is a slide whose media will not arrive, and that is what it
+  // says. It briefly claimed to be pending only because asking the asset pool
+  // about the placeholder left a lease in flight during the first paint; the
+  // pool never held such a ref, so it is no longer asked.
+  it('renders an untracked generated placeholder as disabled when generation is off', () => {
+    // The workspace's image slot resolves to nothing.
+    setModelSettingsViewForTests({});
     const imageContent: SlideContent = {
       ...content,
       canvas: {
@@ -134,17 +204,16 @@ describe('PlaybackScreenCanvas', () => {
         createElement(
           TestSceneProvider,
           { controller: imageController as SceneDataController },
-          createElement(PlaybackScreenCanvas),
+          createElement(RendererScreenCanvas),
         ),
       ),
     );
 
-    expect(html).toContain('data-media-state="pending"');
+    expect(html).toContain('data-media-state="disabled"');
     expect(html).not.toContain('src="gen_img_1"');
   });
 
   it('renders a completed generated image with the renderer default image treatment', () => {
-    process.env[flag] = 'true';
     useMediaGenerationStore.setState({
       tasks: {
         gen_img_1: {
@@ -191,7 +260,7 @@ describe('PlaybackScreenCanvas', () => {
         createElement(
           TestSceneProvider,
           { controller: imageController as SceneDataController },
-          createElement(PlaybackScreenCanvas),
+          createElement(RendererScreenCanvas),
         ),
       ),
     );

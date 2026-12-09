@@ -41,6 +41,8 @@ export interface SourcePatch {
 
 export interface HtmlAttributeAsset extends AssetRef {
   tagName: string;
+  /** Tag name of the element's parent, e.g. `video` for a `<source>` inside one. */
+  parentTagName?: string;
   attributeName: string;
   attributes: Readonly<Record<string, string>>;
   attributeRange?: SourceRange;
@@ -57,8 +59,10 @@ export interface HtmlTextElement {
 
 export interface HtmlAssetInventory {
   attributeAssets: HtmlAttributeAsset[];
+  classicScripts: HtmlTextElement[];
   moduleScripts: HtmlTextElement[];
   importmaps: HtmlTextElement[];
+  captureAssetManifests: HtmlTextElement[];
   styles: HtmlTextElement[];
   styleAttributes: Array<{ css: string; range?: SourceRange }>;
   svgPresentationAttributes: Array<{
@@ -175,8 +179,10 @@ function attributeRange(
 export function analyzeHtmlAssetInventory(html: string): HtmlAssetInventory {
   const inventory: HtmlAssetInventory = {
     attributeAssets: [],
+    classicScripts: [],
     moduleScripts: [],
     importmaps: [],
+    captureAssetManifests: [],
     styles: [],
     styleAttributes: [],
     svgPresentationAttributes: [],
@@ -193,6 +199,10 @@ export function analyzeHtmlAssetInventory(html: string): HtmlAssetInventory {
         kind,
         url: attribute.value,
         tagName: element.tagName,
+        parentTagName:
+          element.parentNode && 'tagName' in element.parentNode
+            ? element.parentNode.tagName
+            : undefined,
         attributeName: name,
         attributes: attrs,
         attributeRange: attributeRange(element, attribute),
@@ -251,8 +261,21 @@ export function analyzeHtmlAssetInventory(html: string): HtmlAssetInventory {
 
     const text = textElement(html, element);
     if (text?.tagName === 'style') inventory.styles.push(text);
+    if (
+      text?.tagName === 'script' &&
+      attrs.src === undefined &&
+      (!type || /^(?:application|text)\/(?:java|ecma)script$/.test(type))
+    ) {
+      inventory.classicScripts.push(text);
+    }
     if (text?.tagName === 'script' && type === 'module') inventory.moduleScripts.push(text);
     if (text?.tagName === 'script' && type === 'importmap') inventory.importmaps.push(text);
+    if (
+      text?.tagName === 'script' &&
+      type === 'application/json' &&
+      'data-openmaic-offline-assets' in attrs
+    )
+      inventory.captureAssetManifests.push(text);
 
     for (const child of element.childNodes) if (isElement(child)) visit(child);
     if (isTemplate(element)) {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const bedrockMock = vi.hoisted(() => ({
   languageModel: vi.fn((modelId: string) => ({ endpoint: 'bedrock', modelId })),
@@ -16,6 +16,60 @@ vi.mock('@aws-sdk/credential-providers', () => ({
 }));
 
 import { getModel, getModelInfo, getProvider, isProviderKeyRequired } from '@/lib/ai/providers';
+
+import { resolveModel } from '@/lib/server/resolve-model';
+import { setDeploymentConfigForTests } from '@/lib/server/model-config/runtime';
+
+describe('Bedrock body requests', () => {
+  afterEach(() => setDeploymentConfigForTests());
+
+  it('uses the declared deployment provider while enforcing its model allowlist', async () => {
+    const modelId = 'us.anthropic.claude-sonnet-5';
+    setDeploymentConfigForTests({
+      layer: null,
+      legacy: false,
+      notices: [],
+    });
+    await expect(resolveModel({ modelString: `bedrock:${modelId}` })).rejects.toThrow(
+      'must be enabled by the server operator',
+    );
+
+    bedrockMock.createAmazonBedrock.mockReturnValue(bedrockMock.languageModel);
+    setDeploymentConfigForTests({
+      layer: {
+        source: 'deployment',
+        config: {
+          providers: {
+            bedrock: {
+              preset: 'bedrock',
+              apiKey: 'example-server-token',
+              baseUrl: 'https://example.com',
+              models: [modelId],
+            },
+          },
+        },
+      },
+      legacy: false,
+      notices: [],
+    });
+    await expect(
+      resolveModel({
+        modelString: `bedrock:${modelId}`,
+        apiKey: 'example-client-token',
+        baseUrl: 'https://example.org',
+      }),
+    ).resolves.toMatchObject({ providerId: 'bedrock', modelId, serverManaged: true });
+    expect(bedrockMock.createAmazonBedrock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        apiKey: 'example-server-token',
+        baseURL: 'https://example.com',
+      }),
+    );
+    await expect(resolveModel({ modelString: 'bedrock:unlisted' })).rejects.toThrow(
+      /not authorized/,
+    );
+  });
+});
 
 describe('Bedrock provider defaults', () => {
   beforeEach(() => {
@@ -143,5 +197,45 @@ describe('Bedrock provider defaults', () => {
         apiKey: 'bedrock-bearer',
       }),
     );
+  });
+
+  it('routes Bedrock requests through the extended-timeout transport', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      globalThis.fetch = fetchMock as typeof fetch;
+
+      getModel({
+        providerId: 'bedrock',
+        modelId: 'us.anthropic.claude-sonnet-5',
+        apiKey: '',
+      });
+
+      // Bedrock goes through the same transport seam as every other provider:
+      // without the fetch override, undici's default 300 s headers timeout
+      // would still cap non-streaming thinking completions.
+      const options = bedrockMock.createAmazonBedrock.mock.calls.at(-1)?.[0] as {
+        fetch?: typeof fetch;
+      };
+      expect(options?.fetch).toBeTruthy();
+
+      await options?.fetch?.(
+        'https://bedrock-runtime.us-west-2.amazonaws.com/us.anthropic.claude-sonnet-5/invoke',
+        { method: 'POST' },
+      );
+
+      const init = fetchMock.mock.calls.at(-1)?.[1] as RequestInit & {
+        dispatcher?: unknown;
+      };
+      expect(init?.dispatcher).toBeTruthy();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -1,8 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { useMobileLayout } from '@/lib/adaptive/adaptive-provider';
 import { useAnimate } from 'motion/react';
-import { SlideCanvas, type SlideEffects } from '@openmaic/renderer';
+import { SlideCanvas, SlideRendererProvider, type SlideEffects } from '@openmaic/renderer';
 import type { PPTImageElement, PPTVideoElement } from '@openmaic/dsl';
 import { Film, ImageOff, Paintbrush, RotateCcw, ShieldAlert, VideoOff } from 'lucide-react';
 import { useCanvasStore } from '@/lib/store';
@@ -12,12 +13,13 @@ import { useResolvedSlideMedia, type ResolvedSlideMediaEntry } from '../use-reso
 import { retryMediaTask } from '@/lib/media/media-orchestrator';
 import { useI18n } from '@/lib/hooks/use-i18n';
 import { createLogger } from '@/lib/logger';
+import { mediaFailureNoticeKey } from '@/lib/media/media-failure';
 import { mediaResolutionCanRetry, type MediaResolution } from '@/lib/media/resolve-media-ref';
 import { SCREEN_ELEMENT_ID_PREFIX } from '../element-dom';
 
 const log = createLogger('RendererScreenCanvas');
 
-function PlaybackVideoContent({
+export function PlaybackVideoContent({
   element,
   media,
   sceneId,
@@ -43,6 +45,8 @@ function PlaybackVideoContent({
   const showDisabled = media?.resolution.kind === 'disabled';
   const showError = media?.resolution.kind === 'failed';
   const canRetry = mediaResolutionCanRetry(media?.resolution);
+  // A refusal shows why instead of a Retry that would fail the same way.
+  const failureNotice = mediaFailureNoticeKey(task?.errorCode);
 
   useEffect(() => {
     videoRef.current?.pause();
@@ -107,12 +111,13 @@ function PlaybackVideoContent({
   if (showError && media?.resolution.kind === 'failed') {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 rounded bg-red-50 dark:bg-red-900/20">
-        {task?.errorCode === 'CONTENT_SENSITIVE' ? (
+        {failureNotice ? (
           <div className="flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-amber-600 dark:text-amber-400">
             <ShieldAlert className="h-3 w-3 shrink-0" />
-            <span>{t('settings.mediaContentSensitive')}</span>
+            <span>{t(failureNotice)}</span>
           </div>
-        ) : canRetry ? (
+        ) : null}
+        {canRetry ? (
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -142,6 +147,7 @@ function PlaybackVideoContent({
           poster={resolvedPoster ?? undefined}
           preload="metadata"
           controls
+          playsInline
           onEnded={handleEnded}
         />
         {canRetry ? (
@@ -206,6 +212,8 @@ export function PlaybackImageContent({
   const task = media?.task;
   const state = getPlaybackImageState(media?.resolution ?? { kind: 'placeholder' });
   const canRetry = mediaResolutionCanRetry(media?.resolution);
+  // A refusal shows why instead of a Retry that would fail the same way.
+  const failureNotice = mediaFailureNoticeKey(task?.errorCode);
 
   if (state === 'pending') {
     return (
@@ -244,12 +252,13 @@ export function PlaybackImageContent({
         className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-red-50 dark:bg-red-900/20"
         data-media-state="failed"
       >
-        {task?.errorCode === 'CONTENT_SENSITIVE' ? (
+        {failureNotice ? (
           <div className="flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-amber-600 dark:text-amber-400">
             <ShieldAlert className="h-3 w-3 shrink-0" />
-            <span>{t('settings.mediaContentSensitive')}</span>
+            <span>{t(failureNotice)}</span>
           </div>
-        ) : canRetry ? (
+        ) : null}
+        {canRetry ? (
           <button
             onClick={(event) => {
               event.stopPropagation();
@@ -295,7 +304,9 @@ export function RendererScreenCanvas() {
   const slide = useSceneSelector<SlideContent, SlideContent['canvas']>((content) => content.canvas);
   const resolved = useResolvedSlideMedia(slide);
 
-  const canvasPercentage = useCanvasStore.use.canvasPercentage();
+  const storedCanvasPercentage = useCanvasStore.use.canvasPercentage();
+  const mobile = useMobileLayout();
+  const canvasPercentage = mobile ? 100 : storedCanvasPercentage;
   const setCanvasScale = useCanvasStore.use.setCanvasScale();
 
   const highlightedElementIds = useCanvasStore.use.highlightedElementIds();
@@ -349,31 +360,33 @@ export function RendererScreenCanvas() {
   ]);
 
   return (
-    <SlideCanvas
-      slide={resolved.slide}
-      canvasPercentage={canvasPercentage}
-      onScaleChange={handleScaleChange}
-      effects={effects}
-      elementIdPrefix={SCREEN_ELEMENT_ID_PREFIX}
-      renderImage={(element, _src, defaultContent) => (
-        <PlaybackImageContent
-          element={element}
-          defaultContent={defaultContent}
-          media={resolved.byElementId[element.id]}
-          sceneId={sceneId}
-          slideId={slide.id}
-        />
-      )}
-      renderVideo={(element) => (
-        <PlaybackVideoContent
-          element={element}
-          media={resolved.byElementId[element.id]}
-          sceneId={sceneId}
-          slideId={slide.id}
-        />
-      )}
-      videoInteractive
-      chrome
-    />
+    <SlideRendererProvider slide={resolved.slide} classroomSizing>
+      <SlideCanvas
+        slide={resolved.slide}
+        canvasPercentage={canvasPercentage}
+        onScaleChange={handleScaleChange}
+        effects={effects}
+        elementIdPrefix={SCREEN_ELEMENT_ID_PREFIX}
+        renderImage={(element, _src, defaultContent) => (
+          <PlaybackImageContent
+            element={element}
+            defaultContent={defaultContent}
+            media={resolved.byElementId[element.id]}
+            sceneId={sceneId}
+            slideId={slide.id}
+          />
+        )}
+        renderVideo={(element) => (
+          <PlaybackVideoContent
+            element={element}
+            media={resolved.byElementId[element.id]}
+            sceneId={sceneId}
+            slideId={slide.id}
+          />
+        )}
+        videoInteractive
+        chrome
+      />
+    </SlideRendererProvider>
   );
 }

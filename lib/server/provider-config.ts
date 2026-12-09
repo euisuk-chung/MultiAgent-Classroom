@@ -1,8 +1,22 @@
+import {
+  ALIDOCMIND_LEGACY_SETTINGS,
+  LEGACY_BEARER_TOKEN_ENV,
+} from '@/lib/config/provider-migration';
+import { presetIdFor } from '@/lib/config/preset-ids';
+import { WEB_SEARCH_PROVIDERS } from '@/lib/web-search/constants';
+import {
+  assertDeploymentModelAuthorized,
+  selectsUpstreamModel,
+  deploymentAuthorizedModels,
+  deploymentDefaultModel,
+  ModelAuthorizationError,
+} from '@/lib/server/model-config/model-authorization';
+import { deploymentConfig } from '@/lib/server/model-config/runtime';
+import type { SlotCapability } from '@/lib/config/model-slots';
 /**
  * Server-side Provider Configuration
  *
- * Loads provider configs from YAML (primary) + environment variables (fallback).
- * Keys never leave the server — only provider IDs and metadata are exposed via API.
+ * Compatibility helpers for request-body settings and operator force-off policy.
  */
 
 import fs from 'fs';
@@ -10,11 +24,14 @@ import path from 'path';
 import yaml from 'js-yaml';
 import { createLogger } from '@/lib/logger';
 import {
-  DEFAULT_QWEN_TTS_VOICE_CLONE_MODEL,
+  DEFAULT_QWEN_VOICE_CLONE_TARGET,
+  QWEN_VOICE_CLONE_GROUP_ID,
   isQwenCatalogVoice,
   isQwenVoiceCloneModel,
+  isVoiceCloneGroupId,
   TTS_PROVIDERS,
 } from '@/lib/audio/constants';
+import { PDF_PROVIDERS } from '@/lib/pdf/constants';
 
 const log = createLogger('ServerProviderConfig');
 
@@ -22,7 +39,7 @@ const log = createLogger('ServerProviderConfig');
 // Types
 // ---------------------------------------------------------------------------
 
-interface ServerProviderEntry {
+export interface ServerProviderEntry {
   apiKey: string;
   baseUrl?: string;
   models?: string[];
@@ -39,7 +56,7 @@ interface ServerProviderEntry {
   enabled?: boolean;
 }
 
-interface ServerConfig {
+export interface ServerConfig {
   providers: Record<string, ServerProviderEntry>;
   tts: Record<string, ServerProviderEntry>;
   asr: Record<string, ServerProviderEntry>;
@@ -55,12 +72,8 @@ interface ServerConfig {
 // Env-var prefix mappings
 // ---------------------------------------------------------------------------
 
-/**
- * Env-var prefix → LLM provider-id mapping (e.g. `DEEPSEEK_API_KEY` configures
- * the `deepseek` provider). Exported for boot-time config validation, which
- * checks `<PREFIX>_MODELS` pins against the provider's key env.
- */
-export const LLM_ENV_MAP: Record<string, string> = {
+/** Legacy provider prefixes used for migration warnings. */
+const LLM_ENV_MAP: Record<string, string> = {
   OPENAI: 'openai',
   AZURE_OPENAI: 'azure',
   ATLASCLOUD: 'atlascloud',
@@ -79,6 +92,7 @@ export const LLM_ENV_MAP: Record<string, string> = {
   TENCENT_HUNYUAN: 'tencent-hunyuan',
   XIAOMI: 'xiaomi',
   MIMO: 'xiaomi',
+  TOKENDANCE: 'tokendance',
   OLLAMA: 'ollama',
   LEMONADE: 'lemonade',
   BEDROCK: 'bedrock',
@@ -93,6 +107,9 @@ const TTS_ENV_MAP: Record<string, string> = {
   TTS_DOUBAO: 'doubao-tts',
   TTS_ELEVENLABS: 'elevenlabs-tts',
   TTS_MINIMAX: 'minimax-tts',
+  TTS_XIAOMI: 'xiaomi-tts',
+  TTS_DEEPSEEK: 'deepseek-tts',
+  TTS_GOOGLE: 'google-tts',
   TTS_LEMONADE: 'lemonade-tts',
 };
 
@@ -102,14 +119,17 @@ const ASR_ENV_MAP: Record<string, string> = {
   ASR_AZURE: 'azure-asr',
   ASR_FUNASR: 'funasr-asr',
   ASR_LEMONADE: 'lemonade-asr',
+  ASR_XIAOMI: 'xiaomi-asr',
+  ASR_DEEPSEEK: 'deepseek-asr',
 };
 
-const PDF_ENV_MAP: Record<string, string> = {
-  PDF_UNPDF: 'unpdf',
-  PDF_MINERU: 'mineru',
-  PDF_MINERU_CLOUD: 'mineru-cloud',
-};
-
+/** PDF providers declaring legacy env variables, in registry order. */
+const PDF_LEGACY_ENV = Object.values(PDF_PROVIDERS).flatMap((provider) =>
+  provider.legacyEnv ? [{ provider, env: provider.legacyEnv }] : [],
+);
+const PDF_ENV_MAP: Record<string, string> = Object.fromEntries(
+  PDF_LEGACY_ENV.map(({ provider, env }) => [env.prefix, provider.id]),
+);
 const IMAGE_ENV_MAP: Record<string, string> = {
   IMAGE_OPENAI: 'openai-image',
   IMAGE_SEEDREAM: 'seedream',
@@ -117,20 +137,24 @@ const IMAGE_ENV_MAP: Record<string, string> = {
   IMAGE_NANO_BANANA: 'nano-banana',
   IMAGE_MINIMAX: 'minimax-image',
   IMAGE_GROK: 'grok-image',
+  IMAGE_GLM: 'glm-image',
   IMAGE_LEMONADE: 'lemonade',
+  IMAGE_OPENROUTER: 'openrouter-image',
 };
 
 const VIDEO_ENV_MAP: Record<string, string> = {
   VIDEO_SEEDANCE: 'seedance',
   VIDEO_KLING: 'kling',
-  VIDEO_VEO: 'veo',
   VIDEO_MINIMAX: 'minimax-video',
   VIDEO_GROK: 'grok-video',
   VIDEO_HAPPYHORSE: 'happyhorse',
+  VIDEO_OPENROUTER: 'openrouter-video',
 };
 
 const WEB_SEARCH_ENV_MAP: Record<string, string> = {
   TAVILY: 'tavily',
+  EXA: 'exa',
+  FIRECRAWL: 'firecrawl',
   BOCHA: 'bocha',
   BRAVE: 'brave',
   BAIDU: 'baidu',
@@ -177,7 +201,11 @@ const DISABLE_ENV_MAPS: Record<CapabilitySection, Record<string, string>> = {
     IMAGE_COMFYUI: 'comfyui-image',
   },
   video: { ...VIDEO_ENV_MAP },
-  webSearch: { ...WEB_SEARCH_ENV_MAP },
+  webSearch: {
+    ...WEB_SEARCH_ENV_MAP,
+    WEB_SEARCH_KIMI: 'kimi',
+    WEB_SEARCH_DEEPSEEK: 'deepseek',
+  },
 };
 
 /** YAML section key per capability (web-search is hyphenated in YAML). */
@@ -203,107 +231,46 @@ type YamlData = Partial<{
   'web-search': Record<string, Partial<ServerProviderEntry>>;
 }>;
 
-function loadYamlFile(filename: string): YamlData {
+function loadYamlFile(filename: string, warnOnFailure = true): YamlData | undefined {
   try {
-    const filePath = path.join(process.cwd(), filename);
+    const filePath = path.join(/* turbopackIgnore: true */ process.cwd(), filename);
     if (!fs.existsSync(filePath)) return {};
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = yaml.load(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object') return {};
+    if (parsed == null) return {};
+    if (!isYamlMapping(parsed)) return undefined;
     return parsed as YamlData;
-  } catch (e) {
-    log.warn(`[ServerProviderConfig] Failed to load ${filename}:`, e);
-    return {};
+  } catch {
+    if (warnOnFailure) {
+      log.warn(`[ServerProviderConfig] Failed to read force-off settings from ${filename}`);
+    }
+    return undefined;
   }
+}
+
+function isYamlMapping(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasDeprecatedYamlProviderSettings(): boolean {
+  const data = loadYamlFile(DEFAULT_FILENAME, false);
+  if (!data) return true;
+  const forceOffSections: ReadonlySet<string> = new Set(Object.values(YAML_SECTION_KEY));
+  return Object.entries(data).some(([section, entries]) => {
+    if (!isYamlMapping(entries)) return true;
+    return Object.values(entries).some(
+      (entry) =>
+        !forceOffSections.has(section) ||
+        !isYamlMapping(entry) ||
+        entry.enabled !== false ||
+        Object.keys(entry).length !== 1,
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Env-var helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Normalize a configured model list the same way the env-var path does:
- * trim whitespace and drop empty entries. The YAML path stores model arrays
- * verbatim, so without this a garbage `models: [""]` would surface as a
- * truthy pin (its first entry, an empty string). Returns undefined when
- * nothing survives normalization ("no models configured").
- */
-function normalizeModelList(models: string[] | undefined): string[] | undefined {
-  const parsed = models?.map((model) => model.trim()).filter(Boolean);
-  return parsed && parsed.length > 0 ? parsed : undefined;
-}
-
-function loadEnvSection(
-  envMap: Record<string, string>,
-  yamlSection: Record<string, Partial<ServerProviderEntry>> | undefined,
-  {
-    requiresBaseUrl = false,
-    keylessProviders = new Set<string>(),
-    baseUrlOptionalProviders = new Set<string>(),
-  }: {
-    requiresBaseUrl?: boolean;
-    keylessProviders?: Set<string>;
-    baseUrlOptionalProviders?: Set<string>;
-  } = {},
-): Record<string, ServerProviderEntry> {
-  const result: Record<string, ServerProviderEntry> = {};
-  const requiresBaseUrlForProvider = (providerId: string) =>
-    requiresBaseUrl && !baseUrlOptionalProviders.has(providerId);
-
-  // First, add everything from YAML as defaults
-  if (yamlSection) {
-    for (const [id, entry] of Object.entries(yamlSection)) {
-      if (
-        requiresBaseUrlForProvider(id)
-          ? !!entry?.baseUrl
-          : entry?.apiKey || (entry?.baseUrl && keylessProviders.has(id))
-      ) {
-        result[id] = {
-          apiKey: entry.apiKey || '',
-          baseUrl: entry.baseUrl,
-          models: normalizeModelList(entry.models),
-          proxy: entry.proxy,
-        };
-      }
-    }
-  }
-
-  // Then, apply env vars (env takes priority over YAML)
-  for (const [prefix, providerId] of Object.entries(envMap)) {
-    const envApiKey = process.env[`${prefix}_API_KEY`] || undefined;
-    const envBaseUrl = process.env[`${prefix}_BASE_URL`] || undefined;
-    const envModelsStr = process.env[`${prefix}_MODELS`];
-    const envModels = envModelsStr
-      ? envModelsStr
-          .split(',')
-          .map((m) => m.trim())
-          .filter(Boolean)
-      : undefined;
-
-    if (result[providerId]) {
-      // YAML entry exists — env vars override individual fields
-      if (envApiKey) result[providerId].apiKey = envApiKey;
-      if (envBaseUrl) result[providerId].baseUrl = envBaseUrl;
-      if (envModels) result[providerId].models = envModels;
-      continue;
-    }
-
-    // Activate on API key, or base URL alone for keyless providers (e.g. Ollama)
-    if (
-      requiresBaseUrlForProvider(providerId)
-        ? !envBaseUrl
-        : !(envApiKey || (envBaseUrl && keylessProviders.has(providerId)))
-    )
-      continue;
-    result[providerId] = {
-      apiKey: envApiKey || '',
-      baseUrl: envBaseUrl,
-      models: envModels,
-    };
-  }
-
-  return result;
-}
 
 /** Parse a boolean-ish env value. Falsey words ⇒ false; anything else ⇒ true. */
 function parseBooleanEnv(raw: string): boolean {
@@ -350,52 +317,47 @@ function collectDisabledProviders(yamlData: YamlData): Record<CapabilitySection,
 // ---------------------------------------------------------------------------
 
 const DEFAULT_FILENAME = 'server-providers.yml';
-const OPENAI_IMAGE_PROVIDER_ID = 'openai-image';
 const ALIDOCMIND_PROVIDER_ID = 'alidocmind';
-const BEDROCK_PROVIDER_ID = 'bedrock';
+let config: ServerConfig | undefined;
 
-/** Cache keyed by YAML filename (empty string = default file). */
-const _configs: Map<string, ServerConfig> = new Map();
-
-/**
- * AliDocMind is server-configured when AK/SK are provided via env
- * (ALIDOCMIND_ACCESS_KEY_ID/SECRET) or YAML. It uses AK/SK rather than a single
- * apiKey, so it needs its own fallback rather than PDF_ENV_MAP's apiKey shape.
- */
-function applyAliDocMindFallback(
-  pdfConfig: Record<string, ServerProviderEntry>,
-  yamlPdfSection: Record<string, Partial<ServerProviderEntry>> | undefined,
-): Record<string, ServerProviderEntry> {
-  const yamlEntry = yamlPdfSection?.[ALIDOCMIND_PROVIDER_ID];
-  const accessKeyId = process.env.ALIDOCMIND_ACCESS_KEY_ID || yamlEntry?.accessKeyId;
-  const accessKeySecret = process.env.ALIDOCMIND_ACCESS_KEY_SECRET || yamlEntry?.accessKeySecret;
-  if (!accessKeyId || !accessKeySecret) {
-    // AliDocMind can only be server-managed with an AK/SK pair. The generic
-    // loader may have created a bare entry from a YAML `baseUrl` alone — drop
-    // it so the provider stays UNMANAGED (clients supply their own creds)
-    // rather than "managed" with no usable credentials, which would both lock
-    // the provider out and silently discard client-entered AK/SK.
-    delete pdfConfig[ALIDOCMIND_PROVIDER_ID];
-    return pdfConfig;
-  }
-
-  // Merge the AK/SK into any entry the generic env/YAML loader already created.
-  // That loader copies only apiKey/baseUrl/models/proxy — never AK/SK — and a
-  // YAML entry with a `baseUrl` makes it create the entry, so returning early
-  // here would leave a "managed" provider with no usable credentials.
-  const existing = pdfConfig[ALIDOCMIND_PROVIDER_ID];
-  pdfConfig[ALIDOCMIND_PROVIDER_ID] = {
-    apiKey: existing?.apiKey ?? '',
-    accessKeyId,
-    accessKeySecret,
-    baseUrl:
-      existing?.baseUrl || yamlEntry?.baseUrl || process.env.ALIDOCMIND_BASE_URL || undefined,
-    models: existing?.models,
-    proxy: existing?.proxy,
-  };
-  return pdfConfig;
+export function deprecatedProviderSettings(
+  env: Readonly<Record<string, string | undefined>>,
+  referencedEnv: ReadonlySet<string>,
+): string[] {
+  const prefixes = new Set(
+    [
+      LLM_ENV_MAP,
+      TTS_ENV_MAP,
+      ASR_ENV_MAP,
+      PDF_ENV_MAP,
+      IMAGE_ENV_MAP,
+      VIDEO_ENV_MAP,
+      WEB_SEARCH_ENV_MAP,
+    ].flatMap((map) => Object.keys(map)),
+  );
+  const names = [
+    ...Array.from(prefixes).flatMap((prefix) =>
+      ['API_KEY', 'BASE_URL', 'MODELS'].map((suffix) => `${prefix}_${suffix}`),
+    ),
+    ...ALIDOCMIND_LEGACY_SETTINGS,
+    LEGACY_BEARER_TOKEN_ENV,
+    'BEDROCK_REGION',
+    'DEFAULT_IMAGE_PROVIDER',
+    'DEFAULT_MODEL',
+    'MODEL_FALLBACK',
+    'MODEL_ROUTES',
+    ...Object.values(WEB_SEARCH_PROVIDERS).flatMap(({ enableEnvVar }) =>
+      enableEnvVar && env[enableEnvVar]?.trim() && parseBooleanEnv(env[enableEnvVar])
+        ? [enableEnvVar]
+        : [],
+    ),
+  ];
+  const detected = [...new Set(names)].filter(
+    (name) => env[name]?.trim() && !referencedEnv.has(name),
+  );
+  if (hasDeprecatedYamlProviderSettings()) detected.push(DEFAULT_FILENAME);
+  return detected.sort();
 }
-
 /**
  * Server-owned AliDocMind AK/SK, if this deployment manages the provider.
  * Returns undefined when AliDocMind is not server-configured (client must
@@ -429,136 +391,22 @@ export function resolveServerMediaExtractorConfig(): {
     accessKeyId: credentials?.accessKeyId,
     accessKeySecret: credentials?.accessKeySecret,
     baseUrl: credentials?.baseUrl,
-    allowEnvFallback: true,
+    allowEnvFallback: false,
   };
-}
-
-function applyOpenAIImageFallback(
-  imageConfig: Record<string, ServerProviderEntry>,
-  yamlImageSection: Record<string, Partial<ServerProviderEntry>> | undefined,
-): Record<string, ServerProviderEntry> {
-  if (imageConfig[OPENAI_IMAGE_PROVIDER_ID]) return imageConfig;
-
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return imageConfig;
-
-  const yamlOpenAIImage = yamlImageSection?.[OPENAI_IMAGE_PROVIDER_ID];
-  imageConfig[OPENAI_IMAGE_PROVIDER_ID] = {
-    apiKey,
-    baseUrl:
-      yamlOpenAIImage?.baseUrl || process.env.IMAGE_OPENAI_BASE_URL || process.env.OPENAI_BASE_URL,
-    models: yamlOpenAIImage?.models,
-    proxy: yamlOpenAIImage?.proxy,
-  };
-  return imageConfig;
-}
-
-function splitModels(models: string | undefined): string[] | undefined {
-  const parsed = models
-    ?.split(',')
-    .map((model) => model.trim())
-    .filter(Boolean);
-  return parsed && parsed.length > 0 ? parsed : undefined;
-}
-
-function applyBedrockProviderConfig(
-  providers: Record<string, ServerProviderEntry>,
-  yamlProviders: Record<string, Partial<ServerProviderEntry>> | undefined,
-): Record<string, ServerProviderEntry> {
-  const yamlBedrock = yamlProviders?.[BEDROCK_PROVIDER_ID];
-  const envApiKey = process.env.BEDROCK_API_KEY || undefined;
-  const envBaseUrl = process.env.BEDROCK_BASE_URL || undefined;
-  const envRegion = process.env.BEDROCK_REGION?.trim() || undefined;
-  const envModels = splitModels(process.env.BEDROCK_MODELS);
-  const hasExplicitBedrockEnv =
-    !!envRegion ||
-    !!envModels ||
-    !!envApiKey ||
-    !!envBaseUrl ||
-    !!process.env.AWS_BEARER_TOKEN_BEDROCK;
-  const hasYamlBedrock = Object.prototype.hasOwnProperty.call(
-    yamlProviders ?? {},
-    BEDROCK_PROVIDER_ID,
-  );
-
-  if (!providers[BEDROCK_PROVIDER_ID] && !hasExplicitBedrockEnv && !hasYamlBedrock) {
-    return providers;
-  }
-
-  providers[BEDROCK_PROVIDER_ID] = {
-    apiKey: envApiKey || yamlBedrock?.apiKey || providers[BEDROCK_PROVIDER_ID]?.apiKey || '',
-    baseUrl: envBaseUrl || yamlBedrock?.baseUrl || providers[BEDROCK_PROVIDER_ID]?.baseUrl,
-    models: envModels || yamlBedrock?.models || providers[BEDROCK_PROVIDER_ID]?.models,
-    proxy: yamlBedrock?.proxy || providers[BEDROCK_PROVIDER_ID]?.proxy,
-  };
-
-  return providers;
-}
-
-function buildConfig(yamlData: YamlData): ServerConfig {
-  const image = applyOpenAIImageFallback(
-    loadEnvSection(IMAGE_ENV_MAP, yamlData.image, {
-      keylessProviders: new Set(['lemonade']),
-    }),
-    yamlData.image,
-  );
-  const providers = applyBedrockProviderConfig(
-    loadEnvSection(LLM_ENV_MAP, yamlData.providers, {
-      keylessProviders: new Set(['ollama', 'lemonade', BEDROCK_PROVIDER_ID]),
-    }),
-    yamlData.providers,
-  );
-
-  return {
-    providers,
-    tts: loadEnvSection(TTS_ENV_MAP, yamlData.tts, {
-      keylessProviders: new Set(['voxcpm-tts', 'lemonade-tts']),
-    }),
-    asr: loadEnvSection(ASR_ENV_MAP, yamlData.asr, {
-      keylessProviders: new Set(['funasr-asr', 'lemonade-asr']),
-    }),
-    pdf: applyAliDocMindFallback(
-      loadEnvSection(PDF_ENV_MAP, yamlData.pdf, {
-        requiresBaseUrl: true,
-        baseUrlOptionalProviders: new Set(['mineru-cloud']),
-      }),
-      yamlData.pdf,
-    ),
-    image,
-    video: loadEnvSection(VIDEO_ENV_MAP, yamlData.video),
-    webSearch: loadEnvSection(WEB_SEARCH_ENV_MAP, yamlData['web-search'], {
-      keylessProviders: new Set(['brave', 'searxng']),
-    }),
-    disabled: collectDisabledProviders(yamlData),
-  };
-}
-
-function logConfig(config: ServerConfig, label: string): void {
-  const counts = [
-    Object.keys(config.providers).length,
-    Object.keys(config.tts).length,
-    Object.keys(config.asr).length,
-    Object.keys(config.pdf).length,
-    Object.keys(config.image).length,
-    Object.keys(config.video).length,
-    Object.keys(config.webSearch).length,
-  ];
-  if (counts.some((c) => c > 0)) {
-    log.info(
-      `[ServerProviderConfig] Loaded (${label}): ${counts[0]} LLM, ${counts[1]} TTS, ${counts[2]} ASR, ${counts[3]} PDF, ${counts[4]} Image, ${counts[5]} Video, ${counts[6]} WebSearch providers`,
-    );
-  }
 }
 
 function getConfig(): ServerConfig {
-  const cached = _configs.get('');
-  if (cached) return cached;
-
-  const yamlData = loadYamlFile(DEFAULT_FILENAME);
-  const config = buildConfig(yamlData);
-  logConfig(config, DEFAULT_FILENAME);
-  _configs.set('', config);
-  return config;
+  // The old file is read only for its force-off policy until that policy is migrated.
+  return (config ??= {
+    providers: {},
+    tts: {},
+    asr: {},
+    pdf: {},
+    image: {},
+    video: {},
+    webSearch: {},
+    disabled: collectDisabledProviders(loadYamlFile(DEFAULT_FILENAME) ?? {}),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -575,9 +423,22 @@ function getConfig(): ServerConfig {
 
 type ProviderSection = 'providers' | 'tts' | 'asr' | 'pdf' | 'image' | 'video' | 'webSearch';
 
+/**
+ * The operator's entry for a provider, or undefined. Provider ids come from
+ * requests, so only the section's own keys count: an id such as `constructor`
+ * or `__proto__` must not resolve to an inherited object property.
+ */
+function serverEntry(
+  section: ProviderSection,
+  providerId: string,
+): ServerProviderEntry | undefined {
+  const entries = getConfig()[section];
+  return Object.hasOwn(entries, providerId) ? entries[providerId] : undefined;
+}
+
 /** Whether the operator configured this provider in the given section. */
 export function isServerConfiguredProvider(section: ProviderSection, providerId: string): boolean {
-  return !!getConfig()[section][providerId];
+  return serverEntry(section, providerId) !== undefined;
 }
 
 /** Whether the operator force-disabled this provider in the given capability section (server precedence). */
@@ -604,7 +465,7 @@ function resolveSectionApiKey(
   providerId: string,
   clientKey?: string,
 ): string {
-  const entry = getConfig()[section][providerId];
+  const entry = serverEntry(section, providerId);
   if (entry) return entry.apiKey || ''; // managed: server key is authoritative
   return clientKey || ''; // unmanaged: client-supplied key only
 }
@@ -614,7 +475,7 @@ function resolveSectionBaseUrl(
   providerId: string,
   clientBaseUrl?: string,
 ): string | undefined {
-  const entry = getConfig()[section][providerId];
+  const entry = serverEntry(section, providerId);
   if (entry) return entry.baseUrl; // managed: server base URL is authoritative
   return clientBaseUrl; // unmanaged: client-supplied base URL only
 }
@@ -622,6 +483,15 @@ function resolveSectionBaseUrl(
 // ---------------------------------------------------------------------------
 // Public API — LLM
 // ---------------------------------------------------------------------------
+
+/**
+ * The resolved server provider configuration (YAML plus environment, with the
+ * operator's force-off switches), for translating it into the model
+ * configuration of RFC #1701. Read-only: callers must not mutate it.
+ */
+export function getServerProviderConfig(): Readonly<ServerConfig> {
+  return getConfig();
+}
 
 /**
  * Returns server-configured LLM providers. Exposes only the allowed model list
@@ -650,7 +520,7 @@ export function resolveBaseUrl(providerId: string, clientBaseUrl?: string): stri
 
 /** Resolve proxy URL for a provider (server config only) */
 export function resolveProxy(providerId: string): string | undefined {
-  return getConfig().providers[providerId]?.proxy;
+  return serverEntry('providers', providerId)?.proxy;
 }
 
 // ---------------------------------------------------------------------------
@@ -700,7 +570,10 @@ export function resolveTTSBaseUrl(providerId: string, clientBaseUrl?: string): s
 
 /** Resolve the server-only Qwen VC model override without exposing env values to clients. */
 export function resolveQwenVoiceCloneModel(): string {
-  return process.env.TTS_QWEN_VOICE_CLONE_MODEL || DEFAULT_QWEN_TTS_VOICE_CLONE_MODEL;
+  const configured = process.env.TTS_QWEN_VOICE_CLONE_MODEL?.trim();
+  return !configured || configured === QWEN_VOICE_CLONE_GROUP_ID
+    ? DEFAULT_QWEN_VOICE_CLONE_TARGET
+    : configured;
 }
 
 export class TTSModelNotAllowedError extends Error {
@@ -714,19 +587,45 @@ export class TTSModelNotAllowedError extends Error {
 }
 
 /**
- * Resolve the TTS model. A managed provider may pin its model server-side
- * (`${PREFIX}_MODELS`, first entry) — authoritative like its key/baseUrl, since
- * the managed-provider UI does not expose a model field. Otherwise the client
- * model wins.
+ * The TTS model of a configured slot: its own model, with only the voice
+ * compatibility rules of `resolveTTSModel` applied (a cloned voice speaks
+ * through the clone model, a catalog voice never does). Legacy server pins do
+ * not apply.
  */
+export function slotTTSModel(
+  providerId: string,
+  modelId: string | undefined,
+  voiceId?: string,
+  configuredVoices?: readonly { id: string }[],
+): string | undefined {
+  return ttsModelFor(providerId, [], modelId, voiceId, configuredVoices);
+}
+
+/** Resolve a TTS model authorized by the deployment, or the BYOK client's choice. */
 export function resolveTTSModel(
   providerId: string,
   clientModel?: string,
   voiceId?: string,
+  configuredVoices?: readonly { id: string }[],
 ): string | undefined {
-  const entry = getConfig().tts[providerId];
-  const pinnedModels = entry?.models?.filter(Boolean) ?? [];
+  // Saved clone groups do not name upstream models. Resolve those before authorization;
+  // explicit model requests and the final wire model both still need authorization.
+  const requestedModel = isVoiceCloneGroupId(providerId, clientModel?.trim())
+    ? ttsModelFor(providerId, [], clientModel?.trim(), voiceId, configuredVoices)
+    : clientModel;
+  const requested = resolveManagedMediaModel('tts', providerId, requestedModel);
+  const model = ttsModelFor(providerId, [], requested, voiceId, configuredVoices);
+  // Voice compatibility may change the wire model; it still needs authorization.
+  return resolveManagedMediaModel('tts', providerId, model);
+}
 
+function ttsModelFor(
+  providerId: string,
+  pinnedModels: string[],
+  clientModel?: string,
+  voiceId?: string,
+  configuredVoices?: readonly { id: string }[],
+): string | undefined {
   if (providerId === 'qwen-tts') {
     const vcModel = resolveQwenVoiceCloneModel();
     const requestedIsVCSentinel = !!clientModel && isQwenVoiceCloneModel(clientModel, vcModel);
@@ -742,7 +641,7 @@ export function resolveTTSModel(
     }
 
     if (voiceId) {
-      if (!isQwenCatalogVoice(voiceId)) return vcModel;
+      if (!isQwenCatalogVoice(voiceId, configuredVoices)) return vcModel;
       const pinnedCatalogModel = pinnedModels.find((model) => model !== vcModel);
       if (pinnedModels.length > 0 && !pinnedCatalogModel) {
         throw new TTSModelNotAllowedError(providerId, TTS_PROVIDERS['qwen-tts'].defaultModelId);
@@ -794,18 +693,9 @@ export function resolveServerASRProviderId(): string | undefined {
   return Object.keys(cfg.asr).find((id) => !cfg.disabled.asr.has(id));
 }
 
-/**
- * Resolve the ASR model. When the operator pinned models server-side
- * (`ASR_<PREFIX>_MODELS`), the allowlisted client choice wins and the first
- * entry is the managed default; otherwise the client model wins.
- */
+/** Resolve the asr model, refusing unlisted models on server-managed credentials. */
 export function resolveASRModel(providerId: string, clientModel?: string): string | undefined {
-  const serverModels = getConfig().asr[providerId]?.models;
-  if (serverModels?.length) {
-    if (clientModel && serverModels.includes(clientModel)) return clientModel;
-    return serverModels[0];
-  }
-  return clientModel;
+  return resolveManagedMediaModel('asr', providerId, clientModel);
 }
 
 // ---------------------------------------------------------------------------
@@ -870,18 +760,9 @@ export function resolveServerImageProviderId(): string | undefined {
   return Object.keys(getConfig().image).find((id) => !disabled.has(id));
 }
 
-/**
- * Resolve the image model. When the operator pinned models server-side
- * (`IMAGE_<PREFIX>_MODELS`), the allowlisted client choice wins and the first
- * entry is the managed default; otherwise the client model wins.
- */
+/** Resolve the image model, refusing unlisted models on server-managed credentials. */
 export function resolveImageModel(providerId: string, clientModel?: string): string | undefined {
-  const serverModels = getConfig().image[providerId]?.models;
-  if (serverModels?.length) {
-    if (clientModel && serverModels.includes(clientModel)) return clientModel;
-    return serverModels[0];
-  }
-  return clientModel;
+  return resolveManagedMediaModel('image', providerId, clientModel);
 }
 
 // ---------------------------------------------------------------------------
@@ -893,10 +774,16 @@ export function resolveImageModel(providerId: string, clientModel?: string): str
  * (presence = managed flag) plus operator force-disabled providers
  * (`{ disabled: true }`), mirroring the TTS listing — disable wins (#665).
  */
-export function getServerVideoProviders(): Record<string, { disabled?: boolean }> {
+export function getServerVideoProviders(): Record<
+  string,
+  { models?: string[]; disabled?: boolean }
+> {
   const cfg = getConfig();
-  const result: Record<string, { disabled?: boolean }> = {};
-  for (const id of Object.keys(cfg.video)) result[id] = {};
+  const result: Record<string, { models?: string[]; disabled?: boolean }> = {};
+  for (const [id, entry] of Object.entries(cfg.video)) {
+    result[id] = {};
+    if (entry.models && entry.models.length > 0) result[id].models = entry.models;
+  }
   for (const id of cfg.disabled.video) result[id] = { disabled: true };
   return result;
 }
@@ -923,18 +810,9 @@ export function resolveServerVideoProviderId(): string | undefined {
   return Object.keys(getConfig().video).find((id) => !disabled.has(id));
 }
 
-/**
- * Resolve the video model. When the operator pinned models server-side
- * (`VIDEO_<PREFIX>_MODELS`), the allowlisted client choice wins and the first
- * entry is the managed default; otherwise the client model wins.
- */
+/** Resolve the video model, refusing unlisted models on server-managed credentials. */
 export function resolveVideoModel(providerId: string, clientModel?: string): string | undefined {
-  const serverModels = getConfig().video[providerId]?.models;
-  if (serverModels?.length) {
-    if (clientModel && serverModels.includes(clientModel)) return clientModel;
-    return serverModels[0];
-  }
-  return clientModel;
+  return resolveManagedMediaModel('video', providerId, clientModel);
 }
 
 // ---------------------------------------------------------------------------
@@ -977,18 +855,12 @@ export function resolveWebSearchBaseUrl(
   return resolveSectionBaseUrl('webSearch', providerId, clientBaseUrl);
 }
 
-/**
- * Resolve the web-search model for model-based providers (currently Claude).
- * A managed provider may pin its model server-side (`${PREFIX}_MODELS`, first
- * entry) — authoritative like its key/baseUrl. Otherwise the client model wins.
- */
+/** Resolve a model-based search provider's authorized model, or the BYOK client's choice. */
 export function resolveWebSearchModel(
   providerId: string,
   clientModel?: string,
 ): string | undefined {
-  const entry = getConfig().webSearch[providerId];
-  if (entry?.models && entry.models.length > 0) return entry.models[0];
-  return clientModel;
+  return resolveManagedMediaModel('webSearch', providerId, clientModel);
 }
 
 export function resolveServerWebSearchProviderId(preferredProviderId?: string): string | undefined {
@@ -1003,10 +875,12 @@ export function resolveServerWebSearchProviderId(preferredProviderId?: string): 
     return preferredProviderId;
   }
   if (enabled('tavily') && webSearch.tavily?.apiKey) return 'tavily';
+  if (enabled('exa') && webSearch.exa?.apiKey) return 'exa';
   if (enabled('bocha') && webSearch.bocha?.apiKey) return 'bocha';
   if (enabled('baidu') && webSearch.baidu?.apiKey) return 'baidu';
   if (enabled('minimax') && webSearch.minimax?.apiKey) return 'minimax';
   if (enabled('claude') && webSearch.claude?.apiKey) return 'claude';
+  if (enabled('firecrawl') && webSearch.firecrawl?.apiKey) return 'firecrawl';
   return Object.keys(webSearch).find(enabled);
 }
 
@@ -1023,4 +897,24 @@ export function getParallelSceneConcurrency(): number {
   const raw = Number.parseInt(process.env.PARALLEL_SCENE_CONCURRENCY ?? '', 10);
   if (!Number.isFinite(raw) || raw <= 0) return 0;
   return Math.min(raw, 10);
+}
+
+/** Legacy media requests may use only this deployment's capability models. */
+function resolveManagedMediaModel(
+  section: 'tts' | 'asr' | 'image' | 'video' | 'webSearch',
+  providerId: string,
+  clientModel?: string,
+): string | undefined {
+  clientModel = clientModel?.trim() || undefined;
+  const entry = serverEntry(section, providerId);
+  const id = presetIdFor(section as SlotCapability, providerId);
+  if (!entry?.apiKey || !selectsUpstreamModel(id, section)) return clientModel;
+  const deployment = deploymentConfig();
+  if (!deployment.legacy) throw new ModelAuthorizationError();
+  const config = deployment.layer?.config;
+  const model = clientModel ?? deploymentAuthorizedModels(config, id, section)[0];
+  if (model !== undefined) assertDeploymentModelAuthorized(config, id, model, section);
+  else if (clientModel !== undefined || deploymentDefaultModel(id, section))
+    throw new ModelAuthorizationError();
+  return model;
 }

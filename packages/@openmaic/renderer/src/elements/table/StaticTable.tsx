@@ -1,9 +1,10 @@
 'use client';
 
-import { useMemo, type CSSProperties } from 'react';
-import type { PPTTableElement, TableCellBorder } from '@openmaic/dsl';
+import { useMemo, useRef, type CSSProperties } from 'react';
+import { normalizeElement, type PPTTableElement, type TableCellBorder } from '@openmaic/dsl';
 import { getTableSubThemeColor } from '../../utils/element';
 import { getTextStyle } from './tableUtils';
+import { useInlineMath, useInnerHtmlGrid } from '../../utils/inlineMath';
 
 function cellBorderCss(b?: TableCellBorder): string | undefined {
   if (!b || b.width <= 0) return undefined;
@@ -16,7 +17,27 @@ interface StaticTableProps {
 }
 
 export function StaticTable({ elementInfo }: StaticTableProps) {
+  // Old persisted courses can predate producer-side validation. Omit only the
+  // malformed table, without rewriting stored data or guessing its row layout.
+  // Keep hooks in a separate component so valid/invalid updates stay safe.
+  let table: PPTTableElement;
+  try {
+    const normalized = normalizeElement(elementInfo);
+    if (normalized.type !== 'table') return null;
+    table = normalized;
+  } catch {
+    return null;
+  }
+  return <ValidTable elementInfo={table} />;
+}
+
+function ValidTable({ elementInfo }: StaticTableProps) {
   const { width, data, colWidths, cellMinHeight, rowHeights, outline, theme } = elementInfo;
+  const tableRef = useRef<HTMLTableElement>(null);
+  const cellText = data.map((row) => row.map((cell) => cell?.text ?? ''));
+  // Stable per-cell values: React then leaves unchanged cell markup alone.
+  const cellHtml = useInnerHtmlGrid(cellText);
+  useInlineMath(tableRef, cellText.flat().join(''));
 
   const [subThemeDark, subThemeLight] = useMemo(() => {
     if (!theme) return ['', ''];
@@ -63,6 +84,8 @@ export function StaticTable({ elementInfo }: StaticTableProps) {
 
   return (
     <table
+      ref={tableRef}
+      data-inline-math-root=""
       className="slide-renderer-prose"
       style={{
         width: '100%',
@@ -140,7 +163,7 @@ export function StaticTable({ elementInfo }: StaticTableProps) {
                     // replacement corrupts style attributes like
                     // `margin-left: calc(42px + 0.25em)` → the title indent is
                     // lost and collides with the cell's left icon (slide 5).
-                    dangerouslySetInnerHTML={{ __html: cell.text }}
+                    dangerouslySetInnerHTML={cellHtml[rowIdx][colIdx]}
                   />
                 </td>
               );
